@@ -6,7 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `scrbddy` scans coding-agent transcripts and shell history for credentials, redacts
 them in place, and records what it changed. TypeScript CLI built on Effect, scheduled
-via launchd, with detection delegated to the `gitleaks` binary.
+via launchd on darwin and crontab on linux, with detection delegated to the `gitleaks`
+binary. Both platforms are supported.
 
 **Read `docs/superpowers/specs/2026-08-04-scrbddy-design.md` before changing anything.**
 It is the source of truth for module boundaries and, more importantly, for the
@@ -81,8 +82,9 @@ Breaking any of these is a correctness or safety bug, not a style question.
 - **No test may reach the real `$HOME`.** `FileSystem` comes from a fixture layer in
   tests. A test that scans the developer's actual `~/.claude` will irreversibly redact
   gigabytes of real transcripts.
-- **The database must never contain a secret.** It stores a truncated hash plus
-  surrounding context with the secret already elided. Raw context would turn the audit
+- **The database must never contain a secret.** It stores a truncated hash, a `hint`
+  (provider prefix + last four characters, enough to identify the key in a console and
+  not enough to reconstruct it), and surrounding context with the secret already elided. Raw context would turn the audit
   database into an indexed, permanent copy of everything the tool just cleaned.
 - **Record state after the write.** The `files` row must hold post-redaction mtime and
   size. Pre-write values re-scan the file forever.
@@ -112,9 +114,9 @@ Breaking any of these is a correctness or safety bug, not a style question.
 
 ## Things that look like bugs but are not
 
-- **launchd, not crontab.** macOS `cron` needs Full Disk Access before it can read
-  `~/.claude` at all; a per-user LaunchAgent inherits the session's TCC grants. The CLI
-  still calls it cron.
+- **launchd on darwin, crontab on linux.** macOS `cron` needs Full Disk Access before it
+  can read `~/.claude` at all; a per-user LaunchAgent inherits the session's grants. No
+  equivalent applies on linux. The CLI calls it cron on both.
 - **SQLite-backed histories are out of scope** — not scanned, not reported, absent from
   the registry. They are live WAL-mode databases held open by running apps. This leaves
   Cursor effectively uncovered, since its IDE chats exist only in `state.vscdb`; the
@@ -128,6 +130,7 @@ Breaking any of these is a correctness or safety bug, not a style question.
 
 `eslint-plugin-agent-code-guard` is the lint floor: typed errors, validated boundaries,
 exhaustive switches — `SourceKind` in particular. Boundaries requiring a `Schema` decode:
-the gitleaks report, `config.json`, every database row, and any user-supplied path.
+the gitleaks report, every database row, and any user-supplied path. There is no config
+file — settings are rows in the database.
 
 A failure on one file is logged, recorded against the run, and does not abort the rest.
