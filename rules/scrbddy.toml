@@ -1,0 +1,38 @@
+# gitleaks configuration for scrbddy.
+#
+# This file is a performance filter, not the security gate. The real gate is
+# ALLOWED_RULES in src/Scanner.ts, which drops any finding whose RuleID is not
+# explicitly listed. Disabling a rule here only saves scan time; adding one back
+# does not widen what gets redacted unless ALLOWED_RULES also lists it.
+#
+# Rules are disabled because transcripts are model-generated prose dense with
+# base64 blobs, UUIDs, hashes, and quoted documentation — material on which
+# high-recall rules misfire. Redaction is irreversible, so recall is traded for
+# precision deliberately.
+
+title = "scrbddy"
+
+[extend]
+useDefault = true
+disabledRules = [
+  # Matches almost any assignment that looks key-shaped. The single largest
+  # source of false positives on prose.
+  "generic-api-key",
+  # Transcripts quote JWTs constantly, nearly always expired or invented.
+  "jwt",
+  "jwt-base64",
+  # High-entropy heuristics over model output flag encoded payloads and hashes.
+  "curl-auth-header",
+  "curl-auth-user",
+  "authenticated-url",
+]
+
+[allowlist]
+description = "Paths that must never be rewritten, enforced again in Redactor's refusal gates"
+paths = [
+  '''\.env$''',
+  '''\.env\.''',
+  '''auth\.json$''',
+  '''\.credentials\.json$''',
+  '''mcp-oauth-tokens\.json$''',
+]
