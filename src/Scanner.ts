@@ -9,7 +9,9 @@ import { Command as PlatformCommand, CommandExecutor, FileSystem, Path } from "@
 import type { PlatformError } from "@effect/platform/Error"
 import { Config, Context, Effect, Layer, Schema, type Scope, Stream } from "effect"
 import { createHash } from "node:crypto"
-import { finding, REDACTOR_VERSION, ScanFailure, type Finding  } from "./domain.js"
+import { ScanFailure } from "./domain/errors.js"
+import { REDACTOR_VERSION, finding, type Finding  } from "./domain/findings.js"
+import type { SourceKind } from "./domain/sources.js"
 
 /**
  * Rule ids scrbddy acts on. Every entry is a structurally unambiguous,
@@ -373,7 +375,7 @@ export class Scanner extends Context.Tag("Scanner")<
   Scanner,
   {
     readonly scanPath: (target: string) => Effect.Effect<readonly Finding[], ScanFailure>
-    readonly rulesetHash: Effect.Effect<string, ScanFailure>
+    readonly rulesetHash: (kind: SourceKind) => Effect.Effect<string, ScanFailure>
   }
 >() {}
 
@@ -391,7 +393,7 @@ export const scannerLive: Layer.Layer<
     const fs = yield* FileSystem.FileSystem
     const path = yield* Path.Path
     const executor = yield* CommandExecutor.CommandExecutor
-    const rulesetHash = yield* Effect.cached(
+    const baseHash = yield* Effect.cached(
       computeRulesetHash(fs, path, executor).pipe(Effect.withSpan("Scanner.rulesetHash"))
     )
     return {
@@ -399,7 +401,12 @@ export const scannerLive: Layer.Layer<
         Effect.scoped(scanTarget(fs, path, executor, target)).pipe(
           Effect.withSpan("Scanner.scanPath", { attributes: { target } })
         ),
-      rulesetHash
+      rulesetHash: (kind: SourceKind) =>
+        baseHash.pipe(
+          Effect.map((base) =>
+            createHash("sha256").update(base).update("\nkind:").update(kind).digest("hex")
+          )
+        )
     }
   })
 ).pipe(Layer.withSpan("scannerLive"))

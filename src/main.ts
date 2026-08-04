@@ -18,17 +18,10 @@ import { Scanner, scannerLive } from "./Scanner.js"
 import { ScanState, scanStateLive } from "./ScanState.js"
 import { scheduleLive, ScheduleService } from "./Schedule.js"
 import { SourceRegistry, sourceRegistryLive, sources } from "./Sources.js"
-import {
-  type DetectedSource,
-  type Redaction,
-  type RedactionOutcome,
-  type Refusal,
-  refusalReason,
-  type RotationEntry,
-  ScanFailure,
-  sourceKind,
-  type SourceStatus, type RefusalReason, type SourceKind 
-} from "./domain.js"
+import { ScanFailure } from "./domain/errors.js"
+import { refusalReason, type Redaction, type RedactionOutcome, type Refusal, type RefusalReason  } from "./domain/findings.js"
+import { sourceKind, type DetectedSource, type SourceKind  } from "./domain/sources.js"
+import type { RotationEntry, SourceStatus } from "./domain/state.js"
 
 /** Environment variable naming the user's home directory. */
 const HOME_VARIABLE = "HOME"
@@ -338,6 +331,12 @@ interface ScanTarget {
 interface ScanContext {
   readonly runId: number
   readonly rulesetHash: string
+  /**
+   * The ruleset hash per file kind. A source's `kind` decides which parser and which
+   * rewrite path a file goes through, so it belongs in the staleness identity: changing
+   * a kind must re-scan that source rather than leaving its rows cached as clean.
+   */
+  readonly rulesetHashByKind: Readonly<Record<SourceKind, string>>
   readonly dryRun: boolean
   readonly all: boolean
   readonly freshnessSeconds: number
@@ -463,7 +462,7 @@ const settle = (deps: ScanDeps, ctx: ScanContext, target: ScanTarget, outcome: R
         sourceId: target.sourceId,
         mtimeMs: after.mtimeMs,
         size: after.size,
-        rulesetHash: ctx.rulesetHash,
+        rulesetHash: ctx.rulesetHashByKind[target.kind],
         scannedAt: yield* nowIso
       })
     }
@@ -489,7 +488,7 @@ const scanOne = (deps: ScanDeps, ctx: ScanContext, target: ScanTarget) =>
         path: target.path,
         mtimeMs: before.mtimeMs,
         size: before.size,
-        rulesetHash: ctx.rulesetHash
+        rulesetHash: ctx.rulesetHashByKind[target.kind]
       })
       if (!needed) {
         return notScanned
@@ -628,7 +627,11 @@ const scanPipeline = Effect.fn("scanPipeline")(function* (input: ScanRequest) {
   const only = yield* validateOnly(input.source)
   const settings = yield* loadSettings()
   const freshnessSeconds = yield* freshnessOf(settings)
-  const rulesetHash = yield* deps.scanner.rulesetHash
+  const rulesetHash = yield* deps.scanner.rulesetHash("jsonl")
+  const rulesetHashByKind = {
+    jsonl: rulesetHash,
+    text: yield* deps.scanner.rulesetHash("text")
+  } as const
   const runId = yield* deps.audit.startRun({ dryRun: input.dryRun, rulesetHash })
   const detected = yield* registry.detect()
   const custom = yield* loadCustomPaths()
@@ -636,6 +639,7 @@ const scanPipeline = Effect.fn("scanPipeline")(function* (input: ScanRequest) {
   const ctx: ScanContext = {
     runId,
     rulesetHash,
+    rulesetHashByKind,
     dryRun: input.dryRun,
     all: input.all,
     freshnessSeconds
@@ -676,20 +680,24 @@ interface StatusView {
  * @param scanner The detection service.
  * @returns The current ruleset hash, or none.
  */
-const rulesetHashOption = (scanner: Context.Tag.Service<Scanner>): Effect.Effect<Option.Option<string>> =>
-  scanner.rulesetHash.pipe(
+const rulesetHashOption = (
+  scanner: Context.Tag.Service<Scanner>
+): Effect.Effect<Option.Option<readonly string[]>> =>
+  Effect.all([scanner.rulesetHash("jsonl"), scanner.rulesetHash("text")]).pipe(
     Effect.map(Option.some),
     Effect.catchTag("ScanFailure", (error) =>
-      Effect.logWarning(`ruleset unavailable: ${error.reason}`).pipe(Effect.as(Option.none<string>())))
+      Effect.logWarning(`ruleset unavailable: ${error.reason}`).pipe(Effect.as(Option.none<readonly string[]>())))
   )
 
 /** Reads the paths already scanned under the current ruleset. */
-const scannedPaths = Effect.fn("scannedPaths")(function* (hash: Option.Option<string>) {
-  if (Option.isNone(hash)) {
+const scannedPaths = Effect.fn("scannedPaths")(function* (
+  hashes: Option.Option<readonly string[]>
+) {
+  if (Option.isNone(hashes)) {
     return new Set<string>()
   }
   const sql = yield* SqlClient.SqlClient
-  const rows = yield* sql`SELECT path FROM files WHERE ruleset_hash = ${hash.value}`
+  const rows = yield* sql`SELECT path FROM files WHERE ruleset_hash IN ${sql.in(hashes.value)}`
   const decoded = yield* decodeScanned(rows).pipe(Effect.catchTag("ParseError", undecodable("files")))
   return new Set(decoded.map((row) => row.path))
 })

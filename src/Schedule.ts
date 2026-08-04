@@ -10,7 +10,8 @@
 import { Command as PlatformCommand, CommandExecutor, FileSystem, Path } from "@effect/platform"
 import type { PlatformError } from "@effect/platform/Error"
 import { Config, Context, Effect, Layer, Option, Schema, type Scope, Stream } from "effect"
-import { ExecutableMissing, platform, ScheduleFailure, type Platform  } from "./domain.js"
+import { ExecutableMissing, ScheduleFailure } from "./domain/errors.js"
+import { platform, type Platform  } from "./domain/sources.js"
 
 /** The launchd job label, which is also the LaunchAgent plist's basename. */
 const jobLabel = "com.scrbddy.scan"

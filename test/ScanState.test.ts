@@ -11,7 +11,7 @@ import { describe, expect, layer } from "@effect/vitest"
 import { ConfigProvider, Context, Effect, Layer, Schema, type Scope } from "effect"
 import { databaseLive } from "../src/Database.js"
 import { ScanState, scanStateLive } from "../src/ScanState.js"
-import type { FileState } from "../src/domain.js"
+import type { FileState } from "../src/domain/state.js"
 
 /** Environment variable the database module resolves its state directory from. */
 const HOME_VARIABLE = "HOME"

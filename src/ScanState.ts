@@ -5,7 +5,7 @@
 
 import { SqlClient, type SqlError } from "@effect/sql"
 import { Context, Effect, Layer, Option, Schema } from "effect"
-import type { FileState } from "./domain.js"
+import type { FileState } from "./domain/state.js"
 
 /** What is known about a file on disk before deciding whether to scan it. */
 interface ScanCandidate {

@@ -7,7 +7,8 @@
 import { SqlClient, SqlError } from "@effect/sql"
 import { Clock, Context, Effect, Layer, Option, Schema } from "effect"
 import type { ParseError } from "effect/ParseResult"
-import type { Redaction, Refusal, RotationEntry } from "./domain.js"
+import type { Redaction, Refusal } from "./domain/findings.js"
+import type { RotationEntry } from "./domain/state.js"
 
 /** Row returned by an insert that yields its new primary key. */
 const idRow = Schema.Struct({ id: Schema.Number })

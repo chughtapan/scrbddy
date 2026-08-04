@@ -10,8 +10,8 @@ import type { PlatformError } from "@effect/platform/Error"
 import { NodeContext } from "@effect/platform-node"
 import { describe, expect, it } from "@effect/vitest"
 import { ConfigProvider, Effect, FastCheck as fc, Inspectable, Layer, Ref, Sink, Stream } from "effect"
-import { ScanFailure } from "../src/domain.js"
 import { ALLOWED_RULES, Scanner, scannerLive } from "../src/Scanner.js"
+import { ScanFailure } from "../src/domain/errors.js"
 
 /** The environment variable the scanner resolves its report directory against. */
 const homeVariable = "HOME"
@@ -475,8 +475,8 @@ describe("Scanner", () => {
         withScanner({ version, exitCode: cleanExit, stderr: "", report: untouched }, () =>
           Effect.gen(function* () {
             const scanner = yield* Scanner
-            const first = yield* scanner.rulesetHash
-            const second = yield* scanner.rulesetHash
+            const first = yield* scanner.rulesetHash("jsonl")
+            const second = yield* scanner.rulesetHash("jsonl")
             expect(second).toBe(first)
             return first
           }))
@@ -486,6 +486,20 @@ describe("Scanner", () => {
       expect(upgraded).toMatch(rulesetHashPattern)
       expect(upgraded).not.toBe(current)
     }))
+
+  it.scoped("derives a different ruleset hash per file kind", () =>
+    withScanner({ version: stubVersion, exitCode: cleanExit, stderr: "", report: untouched }, () =>
+      Effect.gen(function* () {
+        const scanner = yield* Scanner
+        const jsonl = yield* scanner.rulesetHash("jsonl")
+        const text = yield* scanner.rulesetHash("text")
+        expect(jsonl).toMatch(rulesetHashPattern)
+        expect(text).toMatch(rulesetHashPattern)
+        // A source's kind decides which parser and rewrite path a file goes through, so
+        // it belongs in the staleness identity: a file cached as clean under one kind
+        // must not read as covered under the other.
+        expect(text).not.toBe(jsonl)
+      })))
 
   it.scoped.prop(
     "keeps exactly the reported findings whose rule is allowlisted, in order",

@@ -8,15 +8,9 @@ import { FileSystem, Path } from "@effect/platform"
 import type { PlatformError } from "@effect/platform/Error"
 import { Chunk, Clock, Context, Effect, Layer, Match, Option, Random, Ref, Stream } from "effect"
 import { createHash } from "node:crypto"
-import {
-  type Finding,
-  type Redaction,
-  RedactionFailure,
-  type RedactionOutcome,
-  redactionPlaceholder,
-  type RefusalReason,
-  type SourceKind
-} from "./domain.js"
+import { RedactionFailure } from "./domain/errors.js"
+import { redactionPlaceholder, type Finding, type Redaction, type RedactionOutcome, type RefusalReason  } from "./domain/findings.js"
+import type { SourceKind } from "./domain/sources.js"
 
 /** Rewrites matched spans of one file in place, per file kind. */
 export class Redactor extends Context.Tag("Redactor")<

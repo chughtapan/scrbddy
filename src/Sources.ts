@@ -6,7 +6,7 @@
 
 import { FileSystem, Path } from "@effect/platform"
 import { Config, Context, Effect, Layer } from "effect"
-import type { DetectedSource, Source } from "./domain.js"
+import type { DetectedSource, Source } from "./domain/sources.js"
 
 /**
  * The full source registry. A source carrying `platforms` is visible only on

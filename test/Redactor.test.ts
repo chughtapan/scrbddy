@@ -12,15 +12,10 @@ import { SystemError } from "@effect/platform/Error"
 import { NodeContext, NodeFileSystem, NodePath } from "@effect/platform-node"
 import { expect, it } from "@effect/vitest"
 import { Clock, Effect, FastCheck, Layer, Schema } from "effect"
-import {
-  type Finding,
-  RedactionFailure,
-  type RedactionOutcome,
-  redactionPlaceholder,
-  type RefusalReason,
-  type SourceKind
-} from "../src/domain.js"
 import { Redactor, redactorLive } from "../src/Redactor.js"
+import { RedactionFailure } from "../src/domain/errors.js"
+import { redactionPlaceholder, type Finding, type RedactionOutcome, type RefusalReason  } from "../src/domain/findings.js"
+import type { SourceKind } from "../src/domain/sources.js"
 
 const TEMP_PREFIX = "scrbddy-redactor-"
 const SOURCE_ID = "claude-code"

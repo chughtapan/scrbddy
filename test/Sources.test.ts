@@ -9,8 +9,8 @@ import { NodeContext } from "@effect/platform-node"
 import { describe, expect, it } from "@effect/vitest"
 import { ConfigProvider, Effect, FastCheck as fc } from "effect"
 import type * as Scope from "effect/Scope"
-import type { Platform, Source } from "../src/domain.js"
 import { SourceRegistry, sourceRegistryLive, sources } from "../src/Sources.js"
+import type { Platform, Source } from "../src/domain/sources.js"
 
 /** The environment variable the registry expands its tilde patterns against. */
 const homeVariable = "HOME"

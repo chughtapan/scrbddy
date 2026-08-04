@@ -12,7 +12,7 @@ import { describe, expect, layer } from "@effect/vitest"
 import { ConfigProvider, Context, Effect, Layer, Option, Schema, type Scope } from "effect"
 import { Audit, auditLive } from "../src/Audit.js"
 import { databaseLive } from "../src/Database.js"
-import { redactionPlaceholder, type Redaction, type Refusal } from "../src/domain.js"
+import { redactionPlaceholder, type Redaction, type Refusal  } from "../src/domain/findings.js"
 
 /** Environment variable the database module resolves its state directory from. */
 const HOME_VARIABLE = "HOME"
