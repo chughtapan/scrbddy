@@ -26,3 +26,19 @@ export class ScheduleFailure extends Schema.TaggedError<ScheduleFailure>()("Sche
 export class ExecutableMissing extends Schema.TaggedError<ExecutableMissing>()("ExecutableMissing", {
   name: Schema.String
 }) {}
+
+/**
+ * The vault could not supply a key, so nothing can be sealed. Redaction refuses the whole
+ * run on this rather than proceeding, because an unattended run that redacts without
+ * sealing produces permanent edits the user believes are reversible.
+ */
+export class VaultUnavailable extends Schema.TaggedError<VaultUnavailable>()("VaultUnavailable", {
+  backend: Schema.String,
+  reason: Schema.String
+}) {}
+
+/** A redaction could not be undone. */
+export class RestoreFailure extends Schema.TaggedError<RestoreFailure>()("RestoreFailure", {
+  path: Schema.String,
+  reason: Schema.String
+}) {}

@@ -8,8 +8,11 @@ plaintext and stay there. On one real machine scrbddy found seven live credentia
 fish history going back months. It covers Claude Code, Codex, Cursor, opencode, Copilot,
 Aider and Gemini, plus zsh, bash, fish and REPL histories.
 
-**Redaction is irreversible and there are no backups, so always `--dry-run` first.**
-Scrubbing isn't the fix either — the secret already reached the provider, so the output
+**Once installed it edits your files nightly, irreversibly, without asking.** There are no
+backups. That risk is bounded by only ever acting on 30 provider-prefixed rules — never
+generic or entropy-based ones — so a false positive is unlikely, not impossible.
+
+Scrubbing isn't the fix either. The secret already reached the provider, so the output
 that matters is `scrbddy audit --rotate`.
 
 ## Getting started
