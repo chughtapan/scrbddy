@@ -669,3 +669,34 @@ this design rather than a follow-up.
   temporary path fails silently overnight, which is indistinguishable from working.
 - CI builds and tests on darwin and linux, since both are supported platforms and
   `better-sqlite3` resolves prebuilds per platform and arch.
+
+## GSTACK REVIEW REPORT
+
+| Review | Trigger | Why | Runs | Status | Findings |
+|--------|---------|-----|------|--------|----------|
+| CEO Review | `/plan-ceo-review` | Scope & strategy | 0 | — | — |
+| Codex Review | `/codex review` | Independent 2nd opinion | 1 | issues_found | 20 findings, 15 folded, 2 rejected, 3 open |
+| Eng Review | `/plan-eng-review` | Architecture & tests (required) | 1 | issues_open | 26 issues, 2 critical gaps |
+| Design Review | `/plan-design-review` | UI/UX gaps | 0 | — | — |
+| DX Review | `/plan-devex-review` | Developer experience gaps | 0 | — | — |
+
+**CODEX:** Found 20 issues the four-section review missed. Two verified by direct test:
+JSONL stores PEM keys with literal backslash-n so gitleaks never matches them and the
+parse-then-replace step cannot work; Effect 3's `FileSystem` exposes no `O_NOFOLLOW`,
+making the approved symlink gate unbuildable as written.
+
+**CROSS-MODEL:** Both reviewers independently reached fail-closed rule allowlisting, and
+both flagged unattended irreversible redaction as the core risk. Codex went further and
+recommended making redaction manual; that contradicts a decision the user made twice and
+was not applied.
+
+**VERDICT:** ENG REVIEW COMPLETE — scope reduced from 10 modules to 8, 15 findings folded
+into the spec, 12 implementation tasks emitted. Not CLEARED: three decisions remain open.
+
+**UNRESOLVED DECISIONS:**
+- Codex #1 — redaction should be manual, not scheduled. Rejected in favour of the user's
+  standing decision; recorded because two independent reviewers reached it.
+- Codex #4 — `rename` under an open file handle loses an active agent's subsequent
+  writes. Mitigated by the freshness guard, not closed. No mechanism proposed.
+- Codex #9 — gitleaks' nonzero-exit-on-findings behaviour is documented but unverified
+  here; `gitleaks` is not installed on this machine.
