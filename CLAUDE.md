@@ -91,10 +91,22 @@ Breaking any of these is a correctness or safety bug, not a style question.
   newly added rule silently finds nothing because every file is still marked clean.
 - **Respect the freshness guard.** Files touched within `freshnessSeconds` (default 60)
   are skipped; a live session may still be flushing.
-- **Redact only the matched span.** For `jsonl`, reparse and rewrite only the offending
-  line so every other line stays byte-identical. A bad rule must not be able to damage a
-  whole transcript.
-- **Writes are atomic** — temp file, `fsync`, `rename`, preserving mode and ownership.
+- **Redaction differs by kind, deliberately.** `jsonl` streams line by line and rewrites
+  only the offending line, matching against **raw line bytes** — never the parsed object,
+  whose escape representation differs from what gitleaks reported. `text` reads whole and
+  redacts as one unit, because a PEM block spans real newlines there and a line-at-a-time
+  pass silently misses it.
+- **Private keys are covered in `text` sources only.** In JSONL a PEM carries literal
+  backslash-n, so gitleaks' multi-line rules never match it. Never let `status` or the
+  audit database imply otherwise.
+- **A dry run never writes the `files` cache.** `install` ends in a dry run; if it marked
+  files clean the first real run would find nothing, forever, while reporting success.
+- **Refuse, loudly, rather than skip:** symlinks, non-UTF-8 files, `.env` and credential
+  stores, and `text` files over 8 MB. Each becomes a `file_errors` row and a `partial`
+  state in `status` — never a silent pass rendered green.
+- **Writes are atomic** — exclusive temp file, permissions, `fsync` file, `rename`,
+  `fsync` parent directory. ACLs, xattrs, and hardlink identity do not survive; say so
+  rather than implying they do.
 - **scrbddy modifies no other tool's configuration.** It installs no editor hooks and
   never edits `~/.claude/settings.json` or `~/.codex/config.toml`.
 

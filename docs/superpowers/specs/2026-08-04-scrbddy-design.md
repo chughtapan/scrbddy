@@ -237,8 +237,8 @@ tokens, Google API keys, Stripe live keys, SendGrid, Twilio, npm, PyPI, and PEM 
 key blocks. Generic and entropy-based rules are excluded.
 
 This trades away the long tail of homegrown credential formats. That recall was not
-safely actionable under irreversible redaction anyway; those cases are reported by
-`--dry-run` runs with the allowlist relaxed, and handled by hand.
+safely actionable under irreversible redaction anyway; that recall is simply not covered, and
+`status` does not claim otherwise. There is no relaxed-rules mode.
 
 ## 6. Redaction
 
@@ -366,14 +366,22 @@ The `cursor` source scans `~/.cursor/projects/**` and `~/.cursor/ai-tracking/**`
 are metadata rather than conversation content, so a green `cursor` line in `status`
 means those files are clean — not that Cursor chats have been checked.
 
-With SQLite gone, `SourceKind` is `'jsonl' | 'text'` and `status` renders two states
-plus absence: `clean`, `findings`, `not found`.
+With SQLite gone, `SourceKind` is `'jsonl' | 'text'`. A binary clean/findings display would be
+dishonest, because a source can be neither: files skipped as fresh, refused by a §6.3
+gate, or failed to parse are *unexamined*, and rendering them green asserts coverage the
+run never achieved. `status` renders `clean`, `findings`, `partial` (with a count of
+unexamined files and why), and `not found`.
 
 ## 7. Concurrency
 
-`~/.scrbddy/lock` is created with `O_EXCL` and holds pid and start time, so a scheduled
-run and a manual `scrbddy scan` cannot rewrite the same file concurrently. A lock older
-than one hour is treated as stale and broken.
+An **OS-held advisory lock** (`flock`) on `~/.scrbddy/lock` serialises a scheduled run
+against a manual `scrbddy scan`. The kernel releases it when the holder dies, so a
+crashed run never strands it.
+
+Deliberately not a timestamp heuristic: a "stale after one hour" rule breaks the lock
+underneath any legitimate full scan that runs longer than an hour — and the first pass
+over a 6 GB corpus is exactly that — letting two processes rewrite the same file at
+once. Age is not evidence of death.
 
 ## 8. Database
 
@@ -408,12 +416,34 @@ CREATE TABLE redactions (
   line         INTEGER,
   rule         TEXT    NOT NULL,
   secret_hash  TEXT    NOT NULL,
+  hint         TEXT    NOT NULL,   -- safe identifier, e.g. "sk-ant-…7Yq2"
   context      TEXT    NOT NULL,
-  dry_run      INTEGER NOT NULL
+  dry_run      INTEGER NOT NULL,
+  state        TEXT    NOT NULL DEFAULT 'pending'   -- pending | applied; see §6.5
 );
 CREATE INDEX idx_redactions_hash ON redactions(secret_hash);
 CREATE INDEX idx_redactions_ts   ON redactions(ts);
 CREATE INDEX idx_redactions_rule ON redactions(rule);
+
+CREATE TABLE settings (
+  key    TEXT PRIMARY KEY,
+  value  TEXT NOT NULL
+);
+
+CREATE TABLE custom_paths (
+  path  TEXT PRIMARY KEY,
+  kind  TEXT NOT NULL CHECK (kind IN ('jsonl','text'))
+);
+
+CREATE TABLE file_errors (
+  id      INTEGER PRIMARY KEY,
+  run_id  INTEGER NOT NULL REFERENCES runs(id),
+  path    TEXT    NOT NULL,
+  reason  TEXT    NOT NULL,  -- symlink | non-utf8 | functional-secret | oversize | parse | io
+  detail  TEXT,
+  ts      TEXT    NOT NULL
+);
+CREATE INDEX idx_file_errors_run ON file_errors(run_id);
 
 CREATE TABLE files (
   path          TEXT PRIMARY KEY,
@@ -428,6 +458,11 @@ CREATE TABLE files (
 
 `SqliteMigrator` owns its own version table; there is no hand-rolled `meta` row.
 
+A hash alone is not actionable: `sha256:9f2c1a4e` does not say *which* credential to
+rotate, and rotation is the entire point. Each row therefore carries a **`hint`** — the
+rule's provider prefix plus the final four characters, e.g. `sk-ant-…7Yq2`. Enough to
+find the key in a provider console, far too little to reconstruct it.
+
 **`secret_hash` is a truncated SHA-256; the secret itself is never stored.** `context`
 carries ~40 characters either side with the secret already elided. Storing raw context
 would make this database a fresh, indexed, permanent copy of everything the tool just
@@ -439,8 +474,8 @@ error-detection channel, and being able to *interrogate* it is the point.
 
 ```sql
 -- keys to rotate: distinct live secrets, most recently seen first
-SELECT rule, secret_hash, COUNT(*) AS hits, MAX(ts) AS last_seen
-FROM redactions WHERE dry_run = 0
+SELECT rule, hint, secret_hash, COUNT(*) AS hits, MAX(ts) AS last_seen
+FROM redactions WHERE dry_run = 0 AND state = 'applied'
 GROUP BY rule, secret_hash ORDER BY last_seen DESC;
 ```
 
@@ -490,10 +525,17 @@ own block and never disturb neighbouring entries. No TCC equivalent applies.
 
 The CLI reads as `cron` on both.
 
-**Executable resolution.** Both backends need an absolute path to a real executable, so
-`scrbddy install` resolves it and fails loudly if the running process cannot identify a
-stable path — a schedule pointing at a temporary or relative path is a silent no-op at
-3 a.m. See §15.
+**Executable resolution.** launchd and cron run with a minimal environment and almost no
+`PATH`, so resolving `scrbddy` alone is not enough: the npm shim's `#!/usr/bin/env node`
+needs `node`, and the scanner needs `gitleaks`. `scrbddy install` resolves **all three**
+to absolute paths, verifies each is executable, writes them into the schedule entry's
+environment, and refuses to install if any is unresolvable. A schedule that cannot find
+its interpreter is a silent no-op at 3 a.m., indistinguishable from a clean run. See §15.
+
+The claim that a LaunchAgent inherits usable Full Disk Access is **unverified**. It is
+the documented reason to prefer launchd over cron on macOS, but `install` does not rely
+on it: it probe-reads one registry path from the schedule context and reports plainly if
+that context cannot read what the interactive session can.
 
 ## 11. CLI
 
@@ -508,7 +550,9 @@ scrbddy audit [--rotate] [--rule <id>] [--since <date>] [--prune <days>]
 scrbddy install                      detect sources, write config, install schedule,
                                      then run the first scan with --dry-run
 scrbddy uninstall                    remove the schedule
-scrbddy path add|rm|list <path>      custom paths
+scrbddy path add <path> --kind jsonl|text
+scrbddy path rm|list                 custom paths; kind is required on add
+scrbddy source enable|disable <id>
 ```
 
 `scrbddy audit --rotate` prints the rotation list — the tool's primary output under the
