@@ -24,7 +24,6 @@ disabledRules = [
   # High-entropy heuristics over model output flag encoded payloads and hashes.
   "curl-auth-header",
   "curl-auth-user",
-  "authenticated-url",
 ]
 
 [allowlist]
