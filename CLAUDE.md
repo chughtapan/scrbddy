@@ -5,15 +5,58 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 `scrbddy` scans coding-agent transcripts and shell history for credentials, redacts
-them in place, and logs what it changed. TypeScript CLI, scheduled via launchd, with
-detection delegated to the `gitleaks` binary.
+them in place, and records what it changed. TypeScript CLI built on Effect, scheduled
+via launchd, with detection delegated to the `gitleaks` binary.
 
 **Read `docs/superpowers/specs/2026-08-04-scrbddy-design.md` before changing anything.**
-It is the source of truth for the module boundaries and, more importantly, for the
+It is the source of truth for module boundaries and, more importantly, for the
 constraints below — several of which are non-obvious and load-bearing.
 
 Status: spec approved, implementation not yet scaffolded. Build, lint, and test
 commands land with the scaffold; this file is updated then.
+
+## Stack
+
+Effect 3 (`effect@^3.22.1`), the stable line — **not** the 4.0 beta. Effect for
+everything: no manual `spawn`, no `node:fs`, no hand-written argument parsing, no
+`console.log`, no `try`/`catch`.
+
+| Concern | Module |
+|---|---|
+| CLI | `@effect/cli` — `Command`, `Options`, `Args` |
+| Database | `@effect/sql-sqlite-node` — `SqliteClient`, `SqliteMigrator` |
+| SQL and migrations | `@effect/sql` — `SqlClient`, `SqlSchema` |
+| Subprocess | `@effect/platform` — `Command`, `CommandExecutor` |
+| Filesystem | `@effect/platform` — `FileSystem`, `Path` |
+| Runtime | `@effect/platform-node` — `NodeContext`, `NodeRuntime` |
+| Decoding | `Schema` from `effect` core |
+| Errors | `Schema.TaggedError`, `Effect.catchTag` |
+| Logging | `effect/Logger`, `Effect.log*` |
+| Tests | `@effect/vitest` |
+
+`Schema` is in core; `@effect/schema` is superseded and must not be added. Never `any`,
+never `as`, never a namespace. Business logic returning an `Effect` uses `Effect.fn`.
+Layers are provided once at the edge in `main.ts`.
+
+`Command` means two different things — a CLI subcommand in `@effect/cli`, a subprocess
+in `@effect/platform`. `Schedule` is likewise both an Effect primitive and this
+project's launchd module. Check the import.
+
+Effect source for reference is at `.repos/effect`, cloned by
+`scripts/prepare-effect.sh` on `prepare` and gitignored. **Consult it for exact
+signatures before guessing.** It is pinned to the `effect@3.22.1` tag because the
+repository's `main` branch is the 4.0 line, where modules live under `effect/unstable/`
+and the API does not match this project. If the checkout looks like v4, the pin drifted.
+
+## Comments
+
+Light. A short docstring saying what a module or non-obvious function does, and that is
+usually all.
+
+Comments describe what the code does now. Never write a comment about what changed,
+what was removed, what it used to be, or what was rejected — no "we no longer…", no
+"removed X", no "previously this used Y". That history belongs in git and in the spec,
+and in a file it is noise that goes stale.
 
 ## Why the design is shaped this way
 
@@ -24,47 +67,46 @@ undetectable corruption of the user's own history, with no diff and no restore.
 The threat model is *egress*, not local compromise: these files sit at 0600 next to
 `~/.aws/credentials`, so an attacker who can read them has already won. What redaction
 prevents is accidental sharing and backup/sync spread. Consequently the correct response
-to a finding is **rotating the key**, and the audit log is a primary output, not a
-debugging aid.
+to a finding is **rotating the key**, which is why `scrbddy audit --rotate` is the
+primary output and the database is a first-class feature rather than a log.
 
 ## Invariants
 
 Breaking any of these is a correctness or safety bug, not a style question.
 
-- **Detection is fail-closed.** `scanner.ts` drops any finding whose `RuleID` is absent
+- **Detection is fail-closed.** `Scanner` drops any finding whose `RuleID` is absent
   from `ALLOWED_RULES`. The gitleaks config is only a performance filter; this set is
   the real gate. Adding a rule widens what gets permanently edited — treat it with the
   care that implies, and never enable generic or entropy-based rules.
-- **Never test against the real `$HOME`.** All filesystem access goes through an
-  injected root. A test that scans the developer's actual `~/.claude` will redact 6 GB
-  of real transcripts with no way back.
-- **Record state after the write.** `state.ts` must store post-redaction mtime and size.
-  Pre-write values re-queue the file forever.
-- **Ruleset changes invalidate the cache.** State is keyed by a hash of the gitleaks
-  version, config bytes, and `ALLOWED_RULES`. Without this, a new rule silently finds
-  nothing because every file is still marked clean.
+- **No test may reach the real `$HOME`.** `FileSystem` comes from a fixture layer in
+  tests. A test that scans the developer's actual `~/.claude` will irreversibly redact
+  gigabytes of real transcripts.
+- **The database must never contain a secret.** It stores a truncated hash plus
+  surrounding context with the secret already elided. Raw context would turn the audit
+  database into an indexed, permanent copy of everything the tool just cleaned.
+- **Record state after the write.** The `files` row must hold post-redaction mtime and
+  size. Pre-write values re-scan the file forever.
+- **Ruleset changes re-scan everything.** Each `files` row carries the `ruleset_hash` it
+  was scanned under; a differing hash means stale regardless of mtime. Without this, a
+  newly added rule silently finds nothing because every file is still marked clean.
 - **Respect the freshness guard.** Files touched within `freshnessSeconds` (default 60)
   are skipped; a live session may still be flushing.
-- **The audit log must never contain a secret.** It stores a truncated hash plus
-  surrounding context with the secret already elided. Raw context would re-leak
-  everything the tool just cleaned.
 - **Redact only the matched span.** For `jsonl`, reparse and rewrite only the offending
   line so every other line stays byte-identical. A bad rule must not be able to damage a
   whole transcript.
 - **Writes are atomic** — temp file, `fsync`, `rename`, preserving mode and ownership.
 - **scrbddy modifies no other tool's configuration.** It installs no editor hooks and
-  never edits `~/.claude/settings.json` or `~/.codex/config.toml`. Session-end hooks were
-  considered and deliberately rejected.
+  never edits `~/.claude/settings.json` or `~/.codex/config.toml`.
 
 ## Things that look like bugs but are not
 
 - **launchd, not crontab.** macOS `cron` needs Full Disk Access before it can read
   `~/.claude` at all; a per-user LaunchAgent inherits the session's TCC grants. The CLI
   still calls it cron.
-- **SQLite sources are report-only.** `~/.codex/*.sqlite` and Cursor's `state.vscdb` are
-  live WAL-mode databases held open by running apps. This leaves Cursor's IDE chats
-  uncovered, so `status` renders `clean`, `findings`, and `report-only` as three distinct
-  states — an unhandled source must never display as a covered one.
+- **SQLite-backed histories are out of scope** — not scanned, not reported, absent from
+  the registry. They are live WAL-mode databases held open by running apps. This leaves
+  Cursor effectively uncovered, since its IDE chats exist only in `state.vscdb`; the
+  `cursor` source covers metadata files, not conversation content.
 - **`install` ends in a dry run.** The first pass covers the whole corpus with no backups
   behind it, so the finding count is shown before anything is modified.
 - **Rewriting a JSONL line is not byte-preserving.** `JSON.parse`/`stringify` normalizes
@@ -72,9 +114,8 @@ Breaking any of these is a correctness or safety bug, not a style question.
 
 ## Code standards
 
-`eslint-plugin-agent-code-guard` is the lint floor: no raw throws (typed error values),
-validated boundaries, exhaustive switches — `SourceKind` in particular. Boundaries needing
-schema validation: gitleaks JSON output, `config.json`, `state.json`, and any
-user-supplied path.
+`eslint-plugin-agent-code-guard` is the lint floor: typed errors, validated boundaries,
+exhaustive switches — `SourceKind` in particular. Boundaries requiring a `Schema` decode:
+the gitleaks report, `config.json`, every database row, and any user-supplied path.
 
-A failure on one file is recorded and does not abort the run.
+A failure on one file is logged, recorded against the run, and does not abort the rest.
