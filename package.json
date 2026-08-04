@@ -1,0 +1,41 @@
+{
+  "name": "scrbddy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Scans coding-agent transcripts and shell history for credentials, redacts them, and records what to rotate",
+  "type": "module",
+  "bin": {
+    "scrbddy": "./dist/main.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "prepare": "./scripts/prepare-effect.sh",
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "eslint src test && knip",
+    "check": "npm run typecheck && npm run lint && npm run test"
+  },
+  "dependencies": {
+    "@effect/cli": "^0.77.0",
+    "@effect/experimental": "^0.61.1",
+    "@effect/platform": "^0.97.1",
+    "@effect/platform-node": "^0.108.1",
+    "@effect/sql": "^0.52.1",
+    "@effect/sql-sqlite-node": "^0.53.0",
+    "effect": "^3.22.1"
+  },
+  "devDependencies": {
+    "@effect/vitest": "^0.30.0",
+    "@types/node": "^22.10.0",
+    "eslint": "^9.17.0",
+    "eslint-plugin-agent-code-guard": "^0.0.20",
+    "knip": "^6.31.0",
+    "typescript": "^5.7.2",
+    "typescript-eslint": "^8.18.0",
+    "vitest": "^3.2.0"
+  }
+}
