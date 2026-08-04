@@ -55,6 +55,26 @@ const KEY_DIRECTORY_MODE = 0o700
 const HOME_VARIABLE = "HOME"
 
 /**
+ * Environment variable naming the key store, overriding the platform default.
+ *
+ * A machine with no login session has no keychain to prompt against, and a test must
+ * never create a real keychain item; both need the file backend on darwin. Accepts
+ * `keychain` or `file`; anything else is refused rather than quietly ignored, because
+ * silently falling back would put keys somewhere the user did not choose.
+ */
+const BACKEND_VARIABLE = "SCRBDDY_VAULT_BACKEND"
+
+/** The key store the environment names, when it names one. */
+const backendOverride = Config.option(Config.literal("keychain", "file")(BACKEND_VARIABLE))
+
+/**
+ * The key store a platform uses when nothing overrides it.
+ *
+ * @returns The login keychain on darwin, a key file elsewhere.
+ */
+const defaultBackend = (): VaultBackend => (process.platform === "darwin" ? "keychain" : "file")
+
+/**
  * How long a keychain call may take before it counts as unavailable.
  *
  * `security` renders a GUI prompt when an item's access control does not match the
@@ -302,7 +322,7 @@ export class Vault extends Context.Tag("Vault")<
 
 /**
  * The live vault. Backend is chosen by platform: the login keychain on darwin, a 0600
- * file elsewhere.
+ * file elsewhere, unless `SCRBDDY_VAULT_BACKEND` names one.
  *
  * `secret-tool` is deliberately not used on linux. It speaks D-Bus, and the crontab line
  * this project installs carries only `PATH`, so every scheduled run would fail to reach
@@ -319,7 +339,10 @@ export const vaultLive: Layer.Layer<
     const path = yield* Path.Path
     const executor = yield* CommandExecutor.CommandExecutor
     const home = yield* Effect.orDie(Config.string(HOME_VARIABLE))
-    const backend: VaultBackend = process.platform === "darwin" ? "keychain" : "file"
+    const backend: VaultBackend = Option.getOrElse(
+      yield* Effect.orDie(backendOverride),
+      defaultBackend
+    )
 
     const readKey = (keyId: string): Effect.Effect<Option.Option<Uint8Array>> =>
       backend === "keychain"

@@ -12,7 +12,12 @@ import { describe, expect, layer } from "@effect/vitest"
 import { ConfigProvider, Context, Effect, Layer, Option, Schema, type Scope } from "effect"
 import { Audit, auditLive } from "../src/Audit.js"
 import { databaseLive } from "../src/Database.js"
-import { redactionPlaceholder, type Redaction, type Refusal  } from "../src/domain/findings.js"
+import {
+  mintToken,
+  redactionPlaceholder,
+  type Redaction,
+  type Refusal
+} from "../src/domain/findings.js"
 
 /** Environment variable the database module resolves its state directory from. */
 const HOME_VARIABLE = "HOME"
@@ -20,7 +25,7 @@ const HOME_VARIABLE = "HOME"
 /** Prefix for the throwaway home directory each test builds its database beneath. */
 const HOME_PREFIX = "scrbddy-audit-"
 
-/** Every table the first migration is required to create. */
+/** Every table the migrations are required to create. */
 const EXPECTED_TABLES = [
   "runs",
   "redactions",
@@ -28,11 +33,12 @@ const EXPECTED_TABLES = [
   "custom_paths",
   "file_errors",
   "files",
+  "secret_vault",
   "migrations"
 ] as const
 
-/** The migration ledger after any number of opens: exactly one applied migration. */
-const EXPECTED_MIGRATION_IDS = [1] as const
+/** The migration ledger after any number of opens: the base schema and the vault. */
+const EXPECTED_MIGRATION_IDS = [1, 2] as const
 
 /** Ruleset hash every run in this file is recorded under. */
 const RULESET_HASH = "ruleset-a1b2c3d4"
@@ -61,11 +67,26 @@ const OPENAI_HASH = "sha256:1d4b8c60ff927ae3"
 /** Hint for the second secret. */
 const OPENAI_HINT = "sk-…3kQ1"
 
+/**
+ * Tokens binding each fixture redaction to the one placeholder its file carries. Fixed
+ * rather than minted, so a stored row's round trip is compared against a known value.
+ */
+const FIRST_TOKEN = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+
+/** Token of the second site the same Anthropic secret was found at. */
+const SECOND_TOKEN = "1a2b3c4d5e6f708192a3b4c5d6e7f809"
+
+/** Token of the site the OpenAI secret was found at. */
+const OPENAI_TOKEN = "c3d4e5f60718293a4b5c6d7e8f901a2b"
+
 /** Surrounding text with the secret already replaced by the placeholder. */
-const ANTHROPIC_CONTEXT = `export ANTHROPIC_API_KEY=${redactionPlaceholder(ANTHROPIC_RULE)} && run`
+const ANTHROPIC_CONTEXT = `export ANTHROPIC_API_KEY=${redactionPlaceholder(ANTHROPIC_RULE, FIRST_TOKEN)} && run`
+
+/** Surrounding text at the second site, elided by that site's own placeholder. */
+const ANTHROPIC_CONTEXT_AGAIN = `export ANTHROPIC_API_KEY=${redactionPlaceholder(ANTHROPIC_RULE, SECOND_TOKEN)} && run`
 
 /** Surrounding text for the second secret. */
-const OPENAI_CONTEXT = `export OPENAI_API_KEY=${redactionPlaceholder(OPENAI_RULE)} && run`
+const OPENAI_CONTEXT = `export OPENAI_API_KEY=${redactionPlaceholder(OPENAI_RULE, OPENAI_TOKEN)} && run`
 
 /** Source the fixture redactions are attributed to. */
 const SOURCE_ID = "claude-code"
@@ -90,10 +111,11 @@ const ANTHROPIC_REDACTION: Redaction = {
   rule: ANTHROPIC_RULE,
   secretHash: ANTHROPIC_HASH,
   hint: ANTHROPIC_HINT,
-  context: ANTHROPIC_CONTEXT
+  context: ANTHROPIC_CONTEXT,
+  token: FIRST_TOKEN
 }
 
-/** The same secret, second occurrence in another file. */
+/** The same secret, second occurrence in another file and so under its own token. */
 const ANTHROPIC_REDACTION_AGAIN: Redaction = {
   path: SECOND_PATH,
   sourceId: SOURCE_ID,
@@ -101,7 +123,8 @@ const ANTHROPIC_REDACTION_AGAIN: Redaction = {
   rule: ANTHROPIC_RULE,
   secretHash: ANTHROPIC_HASH,
   hint: ANTHROPIC_HINT,
-  context: ANTHROPIC_CONTEXT
+  context: ANTHROPIC_CONTEXT_AGAIN,
+  token: SECOND_TOKEN
 }
 
 /** A different secret, so grouping has something to separate. */
@@ -112,7 +135,8 @@ const OPENAI_REDACTION: Redaction = {
   rule: OPENAI_RULE,
   secretHash: OPENAI_HASH,
   hint: OPENAI_HINT,
-  context: OPENAI_CONTEXT
+  context: OPENAI_CONTEXT,
+  token: OPENAI_TOKEN
 }
 
 /** A file that was refused rather than silently skipped. */
@@ -225,15 +249,20 @@ const openAudit = Effect.fn("openAudit")(function* () {
 
 layer(NodeContext.layer)("Audit", (it) => {
   // Every `context` this file stores is elided by this marker. The column can only be
-  // free of secret material if the marker is a function of the rule and of nothing else,
-  // so that claim is checked generatively rather than on the one fixture rule.
+  // free of secret material if the marker is a function of the matched rule and the site's
+  // token and of nothing else, so that claim is checked generatively rather than on the one
+  // fixture rule.
   it.prop(
-    "elides with a marker determined by the matched rule and nothing else",
+    "elides with a marker determined by the matched rule and the token, and nothing else",
     { rule: Schema.String, other: Schema.String },
     ({ other, rule }) => {
-      const marker = redactionPlaceholder(rule)
+      const token = mintToken()
+      const marker = redactionPlaceholder(rule, token)
       expect(marker).toContain(rule)
-      expect(marker === redactionPlaceholder(other)).toBe(rule === other)
+      expect(marker).toContain(token)
+      expect(marker).toEqual(redactionPlaceholder(rule, token))
+      expect(marker === redactionPlaceholder(other, token)).toBe(rule === other)
+      expect(marker).not.toEqual(redactionPlaceholder(rule, mintToken()))
     }
   )
 

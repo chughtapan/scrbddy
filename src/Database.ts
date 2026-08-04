@@ -43,15 +43,31 @@ const appliedMigration = Schema.Struct({ id: Schema.Number })
 /** Decodes the migration ledger. */
 const decodeApplied = Schema.decodeUnknown(Schema.Array(appliedMigration))
 
+/** The one field of a `PRAGMA table_info` row this module reads. */
+const tableColumn = Schema.Struct({ name: Schema.String })
+
+/** Decodes a `PRAGMA table_info` result. */
+const decodeColumns = Schema.decodeUnknown(Schema.Array(tableColumn))
+
+/** A column a migration adds to an existing table. */
+interface ColumnAddition {
+  readonly table: string
+  readonly column: string
+  readonly statement: string
+}
+
 /** One forward-only migration, applied as a single transaction. */
 interface Migration {
   readonly id: number
   readonly statements: readonly string[]
+  readonly columns?: readonly ColumnAddition[]
 }
 
 /**
- * Schema migrations in application order. Every statement is written `IF NOT EXISTS`
- * so that a ledger disagreeing with the database converges instead of failing.
+ * Schema migrations in application order. Statements are written `IF NOT EXISTS` so a
+ * ledger disagreeing with the database converges instead of failing. Column additions
+ * have no such form in SQLite, so they are listed separately in `columns` and guarded
+ * by a column-list check before they run.
  */
 const MIGRATIONS: readonly Migration[] = [
   {
@@ -110,6 +126,33 @@ const MIGRATIONS: readonly Migration[] = [
          scanned_at    TEXT    NOT NULL
        )`
     ]
+  },
+  {
+    id: 2,
+    columns: [
+      {
+        table: "redactions",
+        column: "token",
+        statement: `ALTER TABLE redactions ADD COLUMN token TEXT`
+      }
+    ],
+    statements: [
+      // No foreign key from token to redactions, deliberately. `audit --prune` deletes
+      // from redactions first, and with `PRAGMA foreign_keys = ON` a reference held here
+      // would make that delete fail for as long as the vault row survived — turning a
+      // routine prune into a permanent failure.
+      `CREATE TABLE IF NOT EXISTS secret_vault (
+         token        TEXT PRIMARY KEY,
+         ciphertext   BLOB NOT NULL,
+         iv           BLOB NOT NULL,
+         tag          BLOB NOT NULL,
+         key_id       TEXT NOT NULL,
+         key_fp       TEXT NOT NULL,
+         expires_at   TEXT NOT NULL
+       )`,
+      `CREATE INDEX IF NOT EXISTS idx_vault_expires ON secret_vault(expires_at)`,
+      `CREATE INDEX IF NOT EXISTS idx_vault_key ON secret_vault(key_id)`
+    ]
   }
 ]
 
@@ -156,12 +199,34 @@ const prepareStorage = Effect.fn("prepareStorage")(function* () {
   return filename
 })
 
-/** Runs one migration's statements and records it in the ledger, as one transaction. */
+/**
+ * Adds a column unless the table already has it.
+ *
+ * SQLite has no `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, so re-running a migration
+ * against a database whose ledger disagrees with its schema would fail outright. The
+ * column list is read first, which keeps the addition idempotent without matching on
+ * driver error text.
+ */
+const addColumn = Effect.fn("addColumn")(function* (addition: ColumnAddition) {
+  const sql = yield* SqlClient.SqlClient
+  const rows = yield* sql.unsafe(`PRAGMA table_info(${addition.table})`)
+  const columns = yield* decodeColumns(rows)
+  if (columns.some((column) => column.name === addition.column)) {
+    return
+  }
+  yield* sql.unsafe(addition.statement)
+})
+
+/** Runs one migration's column additions and statements, and records it in the ledger. */
 const applyMigration = Effect.fn("applyMigration")(function* (migration: Migration) {
   const sql = yield* SqlClient.SqlClient
   const appliedAt = DateTime.formatIso(yield* DateTime.now)
   yield* sql.withTransaction(
     Effect.gen(function* () {
+      yield* Effect.forEach(migration.columns ?? [], addColumn, {
+        concurrency: 1,
+        discard: true
+      })
       yield* Effect.forEach(migration.statements, (statement) => sql.unsafe(statement), {
         concurrency: 1,
         discard: true

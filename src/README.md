@@ -5,23 +5,30 @@ in `main.ts` and never provided inside a module.
 
 | Module | Owns |
 |---|---|
-| `domain.ts` | Shared types and typed errors. No logic, no dependencies. |
+| `domain/` | Shared types and typed errors, split by cohesion: `errors`, `findings`, `sources`, `state`. No logic, no dependencies. |
 | `Sources.ts` | The registry of where each harness and shell stores history, and resolving it against the filesystem. |
 | `Scanner.ts` | Running gitleaks, decoding its report, and applying `ALLOWED_RULES`. |
-| `Redactor.ts` | Rewriting files in place, and the refusal gates that decide when not to. |
+| `Redactor.ts` | Rewriting files in place, sealing what it removes, and the refusal gates that decide when not to. |
+| `Vault.ts` | The epoch key store and the AES-256-GCM seal: login keychain on darwin, a 0600 file elsewhere. |
+| `Restore.ts` | Undoing a redaction: opening a sealed secret and writing it back at the site its placeholder marks. |
 | `Database.ts` | The SQLite client layer and migrations. |
-| `Audit.ts` | Redaction and run history, and the rotation query. |
+| `Audit.ts` | Redaction and run history, the sealed-secret table, and the rotation query. |
 | `ScanState.ts` | The per-file mtime/size cache and ruleset invalidation. |
 | `Schedule.ts` | Installing and removing the scheduled run: launchd on darwin, crontab on linux. |
 | `main.ts` | The CLI command tree, the scan pipeline, and layer wiring. |
 
 ## Boundary
 
-Everything above `domain.ts` depends on it; `domain.ts` depends on nothing but `effect`.
-`Audit` and `ScanState` require `SqlClient`. Everything touching disk requires
-`FileSystem`. No module imports another module's internals — only its exported service
-tag and the shared types.
+Everything above `domain/` depends on it; `domain/` depends on nothing but `effect` and
+`node:crypto`. `Audit` and `ScanState` require `SqlClient`. `Redactor` requires `Vault`
+and `Audit`, because a secret is sealed inside the swap rather than by the caller.
+`Restore` requires `Vault`. Everything touching disk requires `FileSystem`. No module
+imports another module's internals — only its exported service tag, the shared types, and
+the swap helpers `Redactor` exports for `Restore` to rewrite files through.
 
-`Redactor.ts` is the safety-critical one. There are no backups, so its five refusal
-gates (symlink, non-UTF-8, functional-secret, oversize, fresh) are correctness
-requirements rather than hardening. Read `CLAUDE.md` before changing it.
+`Redactor.ts` is the safety-critical one. The vault seals the secret, not the file, and
+only until its epoch key is destroyed, so a rewrite is still an edit no gate downstream
+can take back: the five refusal gates (symlink, non-UTF-8, functional-secret, oversize,
+fresh) are correctness requirements rather than hardening. `Restore.ts` runs the gates
+that still apply to it — symlink, fresh, non-UTF-8 — because it is the one path that puts
+a credential back on disk. Read `CLAUDE.md` before changing either.

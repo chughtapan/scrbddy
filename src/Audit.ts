@@ -2,13 +2,38 @@
  * Records every run, redaction, and refusal, and answers the rotation query —
  * the tool's primary output. Rows carry a truncated hash and an elided hint,
  * never a raw secret.
+ *
+ * `secret_vault` is the one exception, and only in the narrow sense that it holds
+ * ciphertext: the key lives outside the database entirely, in the store `Vault` owns.
  */
 
 import { SqlClient, SqlError } from "@effect/sql"
 import { Clock, Context, Effect, Layer, Option, Schema } from "effect"
 import type { ParseError } from "effect/ParseResult"
+import type { Sealed } from "./Vault.js"
 import type { Redaction, Refusal } from "./domain/findings.js"
 import type { RotationEntry } from "./domain/state.js"
+
+/** Name of the vault table, used in row-decode failure messages. */
+const VAULT_TABLE = "secret_vault"
+
+/**
+ * A redaction that can still be undone: the row that recorded the edit, joined to the
+ * sealed secret it removed. The bytes are opened by `Vault`, never here.
+ */
+export interface RollbackCandidate {
+  readonly redactionId: number
+  readonly token: string
+  readonly path: string
+  readonly rule: string
+  readonly line: number
+  readonly ciphertext: Uint8Array
+  readonly iv: Uint8Array
+  readonly tag: Uint8Array
+  readonly keyId: string
+  readonly keyFingerprint: string
+  readonly expiresAt: string
+}
 
 /** Row returned by an insert that yields its new primary key. */
 const idRow = Schema.Struct({ id: Schema.Number })
@@ -30,7 +55,8 @@ const redactionRow = Schema.Struct({
   rule: Schema.String,
   secretHash: Schema.String,
   hint: Schema.String,
-  context: Schema.String
+  context: Schema.String,
+  token: Schema.String
 })
 
 /** Row shape of the most recent finished run. */
@@ -40,10 +66,42 @@ const runSummaryRow = Schema.Struct({
   filesChanged: Schema.Number
 })
 
+/**
+ * Row shape of a rollback candidate, aliased to `RollbackCandidate`'s field names.
+ *
+ * The three BLOB columns are decoded with `Uint8ArrayFromSelf`, which refines the
+ * driver's value in place rather than transforming it. That is what this boundary
+ * needs: the SQLite driver hands back a `Buffer`, which is a `Uint8Array`, and the
+ * bytes must reach `Vault.open` unaltered — any transcoding here would break the
+ * authentication tag.
+ */
+const rollbackCandidateRow = Schema.Struct({
+  redactionId: Schema.Number,
+  token: Schema.String,
+  path: Schema.String,
+  rule: Schema.String,
+  line: Schema.Number,
+  ciphertext: Schema.Uint8ArrayFromSelf,
+  iv: Schema.Uint8ArrayFromSelf,
+  tag: Schema.Uint8ArrayFromSelf,
+  keyId: Schema.String,
+  keyFingerprint: Schema.String,
+  expiresAt: Schema.String
+})
+
+/** Row shape of a bare epoch identifier. */
+const keyIdRow = Schema.Struct({ keyId: Schema.String })
+
+/** Row shape of a single aggregate count. */
+const countRow = Schema.Struct({ count: Schema.Number })
+
 const decodeIds = Schema.decodeUnknown(Schema.Array(idRow))
 const decodeRotations = Schema.decodeUnknown(Schema.Array(rotationRow))
 const decodeRedactions = Schema.decodeUnknown(Schema.Array(redactionRow))
 const decodeRunSummaries = Schema.decodeUnknown(Schema.Array(runSummaryRow))
+const decodeRollbackCandidates = Schema.decodeUnknown(Schema.Array(rollbackCandidateRow))
+const decodeKeyIds = Schema.decodeUnknown(Schema.Array(keyIdRow))
+const decodeCounts = Schema.decodeUnknown(Schema.Array(countRow))
 
 /**
  * Turns a row-decode failure into this module's error type, keeping the parse
@@ -116,6 +174,26 @@ export class Audit extends Context.Tag("Audit")<
       }>,
       SqlError.SqlError
     >
+    readonly sealSecret: (input: {
+      readonly token: string
+      readonly sealed: Sealed
+      readonly expiresAt: string
+    }) => Effect.Effect<void, SqlError.SqlError>
+    readonly rollbackCandidates: (filter: {
+      readonly runId?: number
+      readonly path?: string
+      readonly redactionId?: number
+    }) => Effect.Effect<readonly RollbackCandidate[], SqlError.SqlError>
+    readonly markRolledBack: (
+      tokens: readonly string[]
+    ) => Effect.Effect<void, SqlError.SqlError>
+    readonly purgeExpiredVault: (
+      nowIso: string
+    ) => Effect.Effect<readonly string[], SqlError.SqlError>
+    readonly reconcileStalePending: (
+      currentRunId: number
+    ) => Effect.Effect<void, SqlError.SqlError>
+    readonly vaultCount: () => Effect.Effect<number, SqlError.SqlError>
   }
 >() {}
 
@@ -168,10 +246,12 @@ export const auditLive: Layer.Layer<Audit, never, SqlClient.SqlClient> = Layer.e
       const ts = yield* nowIso
       const rows = yield* sql`
         INSERT INTO redactions
-          (run_id, ts, path, source_id, line, rule, secret_hash, hint, context, dry_run, state)
+          (run_id, ts, path, source_id, line, rule, secret_hash, hint, context,
+           dry_run, state, token)
         VALUES
           (${runId}, ${ts}, ${r.path}, ${r.sourceId}, ${r.line}, ${r.rule},
-           ${r.secretHash}, ${r.hint}, ${r.context}, ${dryRun ? 1 : 0}, 'pending')
+           ${r.secretHash}, ${r.hint}, ${r.context}, ${dryRun ? 1 : 0}, 'pending',
+           ${r.token})
         RETURNING id
       `
       return yield* insertedId("redactions")(rows)
@@ -206,10 +286,15 @@ export const auditLive: Layer.Layer<Audit, never, SqlClient.SqlClient> = Layer.e
       )
     })
 
+    /**
+     * The most recent redactions. Rows written before the vault existed carry no token;
+     * they surface as an empty string, which is how the rest of the tool spells "not
+     * rollback-eligible".
+     */
     const recentRedactions = Effect.fn("Audit.recentRedactions")(function* (limit: number) {
       const rows = yield* sql`
         SELECT path, source_id AS sourceId, line, rule,
-               secret_hash AS secretHash, hint, context
+               secret_hash AS secretHash, hint, context, COALESCE(token, '') AS token
         FROM redactions
         WHERE dry_run = 0
         ORDER BY ts DESC, id DESC
@@ -236,6 +321,143 @@ export const auditLive: Layer.Layer<Audit, never, SqlClient.SqlClient> = Layer.e
       return Option.fromNullable(summaries[0])
     })
 
+    /**
+     * Stores the ciphertext for one redaction.
+     *
+     * A plain insert rather than an upsert: a token is 128 bits minted per site, so a
+     * conflict is a collision, and overwriting would silently drop another site's secret
+     * and make its rollback write the wrong plaintext.
+     */
+    const sealSecret = Effect.fn("Audit.sealSecret")(function* (input: {
+      readonly token: string
+      readonly sealed: Sealed
+      readonly expiresAt: string
+    }) {
+      yield* sql`
+        INSERT INTO secret_vault (token, ciphertext, iv, tag, key_id, key_fp, expires_at)
+        VALUES (${input.token}, ${input.sealed.ciphertext}, ${input.sealed.iv},
+                ${input.sealed.tag}, ${input.sealed.keyId}, ${input.sealed.keyFingerprint},
+                ${input.expiresAt})
+      `
+    })
+
+    /**
+     * Redactions that still have recoverable ciphertext, newest first.
+     *
+     * Only applied, non-dry-run rows qualify: a pending row describes an edit that may
+     * never have reached disk, a dry-run row describes an edit that certainly did not,
+     * and a rolled-back row has already been restored.
+     */
+    const rollbackCandidates = Effect.fn("Audit.rollbackCandidates")(function* (filter: {
+      readonly runId?: number
+      readonly path?: string
+      readonly redactionId?: number
+    }) {
+      const runId = filter.runId ?? null
+      const path = filter.path ?? null
+      const redactionId = filter.redactionId ?? null
+      const rows = yield* sql`
+        SELECT r.id AS redactionId, r.token AS token, r.path AS path, r.rule AS rule,
+               r.line AS line, v.ciphertext AS ciphertext, v.iv AS iv, v.tag AS tag,
+               v.key_id AS keyId, v.key_fp AS keyFingerprint, v.expires_at AS expiresAt
+        FROM redactions r
+        JOIN secret_vault v ON v.token = r.token
+        WHERE r.dry_run = 0
+          AND r.state = 'applied'
+          AND r.token IS NOT NULL
+          AND (${runId} IS NULL OR r.run_id = ${runId})
+          AND (${path} IS NULL OR r.path = ${path})
+          AND (${redactionId} IS NULL OR r.id = ${redactionId})
+        ORDER BY r.id DESC
+      `
+      return yield* decodeRollbackCandidates(rows).pipe(
+        Effect.catchTag("ParseError", undecodableRow(VAULT_TABLE))
+      )
+    })
+
+    /**
+     * Marks restored redactions and drops their ciphertext.
+     *
+     * The secret is back in the file the moment a rollback succeeds, so keeping a sealed
+     * copy adds no recovery and only extends how long the database carries it.
+     */
+    const markRolledBack = Effect.fn("Audit.markRolledBack")(function* (
+      tokens: readonly string[]
+    ) {
+      if (tokens.length === 0) {
+        return
+      }
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`
+            UPDATE redactions SET state = 'rolled-back' WHERE ${sql.in("token", tokens)}
+          `
+          yield* sql`DELETE FROM secret_vault WHERE ${sql.in("token", tokens)}`
+        })
+      )
+    })
+
+    /** Deletes expired ciphertext and answers the epochs nothing is sealed under any more. */
+    const purgeExpired = Effect.fn("Audit.purgeExpired")(function* (cutoff: string) {
+      const expiring = yield* sql`
+        SELECT DISTINCT key_id AS keyId FROM secret_vault WHERE expires_at <= ${cutoff}
+      `
+      const candidates = yield* decodeKeyIds(expiring).pipe(
+        Effect.catchTag("ParseError", undecodableRow(VAULT_TABLE))
+      )
+      if (candidates.length === 0) {
+        return []
+      }
+      const keyIds = candidates.map((row) => row.keyId)
+      yield* sql`DELETE FROM secret_vault WHERE expires_at <= ${cutoff}`
+      const remaining = yield* sql`
+        SELECT DISTINCT key_id AS keyId FROM secret_vault WHERE ${sql.in("key_id", keyIds)}
+      `
+      const live = yield* decodeKeyIds(remaining).pipe(
+        Effect.catchTag("ParseError", undecodableRow(VAULT_TABLE))
+      )
+      const stillSealed = new Set(live.map((row) => row.keyId))
+      return keyIds.filter((keyId) => !stillSealed.has(keyId))
+    })
+
+    /**
+     * Expiry, as one transaction. Deleting rows and reading what survives have to see the
+     * same database, or a key still holding ciphertext could be reported as destroyable
+     * and then destroyed.
+     */
+    const purgeExpiredVault = Effect.fn("Audit.purgeExpiredVault")(function* (cutoff: string) {
+      return yield* sql.withTransaction(purgeExpired(cutoff))
+    })
+
+    /**
+     * Drops ciphertext left behind by a crash between sealing and renaming.
+     *
+     * A redaction still `pending` from an earlier run names a secret that was sealed but
+     * may never have left the file. Keeping the ciphertext would store a secret that is
+     * also still in plaintext on disk, which the database exists to avoid.
+     */
+    const reconcileStalePending = Effect.fn("Audit.reconcileStalePending")(function* (
+      currentRunId: number
+    ) {
+      yield* sql`
+        DELETE FROM secret_vault
+        WHERE token IN (
+          SELECT token FROM redactions
+          WHERE state = 'pending' AND token IS NOT NULL AND run_id <> ${currentRunId}
+        )
+      `
+    })
+
+    /** How many secrets are currently sealed, which `status` reports. */
+    const vaultCount = Effect.fn("Audit.vaultCount")(function* () {
+      const rows = yield* sql`SELECT COUNT(*) AS count FROM secret_vault`
+      const counts = yield* decodeCounts(rows).pipe(
+        Effect.catchTag("ParseError", undecodableRow(VAULT_TABLE))
+      )
+      const first = counts[0]
+      return first === undefined ? 0 : first.count
+    })
+
     return {
       startRun,
       finishRun,
@@ -244,7 +466,13 @@ export const auditLive: Layer.Layer<Audit, never, SqlClient.SqlClient> = Layer.e
       recordRefusal,
       rotationList,
       recentRedactions,
-      lastRun
+      lastRun,
+      sealSecret,
+      rollbackCandidates,
+      markRolledBack,
+      purgeExpiredVault,
+      reconcileStalePending,
+      vaultCount
     }
   })
 ).pipe(Layer.withSpan("auditLive"))

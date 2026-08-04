@@ -28,6 +28,11 @@ const cachedState = Schema.Struct({
 
 const decodeCachedState = Schema.decodeUnknown(cachedState)
 
+/** The subset a restore compares against: what scrbddy recorded after its own write. */
+const recordedState = Schema.Struct({ mtimeMs: Schema.Number, size: Schema.Number })
+
+const decodeRecordedState = Schema.decodeUnknown(Schema.Array(recordedState))
+
 /**
  * Compares one cached row against a file's current state. A row that fails to decode
  * counts as stale, so an unreadable cache rescans the file rather than reporting a
@@ -73,6 +78,23 @@ export class ScanState extends Context.Tag("ScanState")<
       readonly size: number
       readonly rulesetHash: string
     }) => Effect.Effect<boolean, SqlError.SqlError>
+
+    /**
+     * Reports whether a file still matches the state recorded after scrbddy last wrote
+     * it. True means nothing has touched the file since, which is what lets a restore
+     * skip the freshness guard: the only recent writer was scrbddy itself.
+     *
+     * @param input The file's identity and its current state.
+     * @param input.path The absolute path of the file.
+     * @param input.mtimeMs The file's current modification time in milliseconds.
+     * @param input.size The file's current size in bytes.
+     * @returns True when the cache row matches what is on disk.
+     */
+    readonly matchesRecorded: (input: {
+      readonly path: string
+      readonly mtimeMs: number
+      readonly size: number
+    }) => Effect.Effect<boolean, SqlError.SqlError>
     /**
      * Records the state a file was left in, upserting on path. Call it only after the
      * rewrite, with post-write mtime and size, and only from a run that applies. A dry
@@ -83,6 +105,15 @@ export class ScanState extends Context.Tag("ScanState")<
      * @returns An effect that completes once the row is written.
      */
     readonly record: (state: FileState) => Effect.Effect<void, SqlError.SqlError>
+    /**
+     * Drops one file's cached row. Call it after anything rewrites a file outside a
+     * scan — a rollback, in particular — because the row then describes a file that no
+     * longer exists in that state, and only a run that applies may write a new one.
+     *
+     * @param path The absolute path whose row is dropped.
+     * @returns An effect that completes once the row is gone.
+     */
+    readonly forget: (path: string) => Effect.Effect<void, SqlError.SqlError>
     /**
      * Drops every cached row, so the next run covers the whole corpus.
      *
@@ -131,6 +162,22 @@ export const scanStateLive: Layer.Layer<ScanState, never, SqlClient.SqlClient> =
             ruleset_hash = excluded.ruleset_hash,
             scanned_at = excluded.scanned_at
         `.pipe(Effect.asVoid),
+      matchesRecorded: (input: { readonly path: string; readonly mtimeMs: number
+        readonly size: number }) =>
+        Effect.gen(function* () {
+          const rows = yield* sql`
+            SELECT mtime_ms AS mtimeMs, size FROM files WHERE path = ${input.path}
+          `
+          const decoded = yield* decodeRecordedState(rows).pipe(
+            Effect.catchTag("ParseError", () => Effect.succeed<ReadonlyArray<{ readonly mtimeMs: number
+              readonly size: number }>>([]))
+          )
+          return Option.match(Option.fromNullable(decoded[0]), {
+            onNone: () => false,
+            onSome: (row) => row.mtimeMs === input.mtimeMs && row.size === input.size
+          })
+        }),
+      forget: (path: string) => sql`DELETE FROM files WHERE path = ${path}`.pipe(Effect.asVoid),
       clearAll: () => sql`DELETE FROM files`.pipe(Effect.asVoid)
     }
   })

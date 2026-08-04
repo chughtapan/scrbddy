@@ -61,9 +61,11 @@ and in a file it is noise that goes stale.
 
 ## Why the design is shaped this way
 
-Redaction is **irreversible** — no backups, by explicit decision. That single constraint
-drives most of what follows. A false positive is not a lost secret; it is silent,
-undetectable corruption of the user's own history, with no diff and no restore.
+Redaction rewrites real files, and `install` puts that on a nightly unattended schedule.
+There are no whole-file backups: what the vault stores is the secret and the site it came
+from, encrypted, for 30 days. So a false positive is recoverable within that window and
+permanent after it, and a rewrite is still an edit no downstream gate can take back.
+That is why the refusal gates are correctness requirements rather than hardening.
 
 The threat model is *egress*, not local compromise: these files sit at 0600 next to
 `~/.aws/credentials`, so an attacker who can read them has already won. What redaction
@@ -82,10 +84,22 @@ Breaking any of these is a correctness or safety bug, not a style question.
 - **No test may reach the real `$HOME`.** `FileSystem` comes from a fixture layer in
   tests. A test that scans the developer's actual `~/.claude` will irreversibly redact
   gigabytes of real transcripts.
-- **The database must never contain a secret.** It stores a truncated hash, a `hint`
-  (provider prefix + last four characters, enough to identify the key in a console and
-  not enough to reconstruct it), and surrounding context with the secret already elided. Raw context would turn the audit
-  database into an indexed, permanent copy of everything the tool just cleaned.
+- **The database must never contain a readable secret.** `redactions` stores a truncated
+  hash, a `hint` (provider prefix + last four characters, enough to identify the key in a
+  console and not enough to reconstruct it), and surrounding context with the secret
+  already elided. `secret_vault` stores the secret itself, but only as AES-256-GCM
+  ciphertext whose key lives outside the database entirely — the login keychain on
+  darwin, `~/.local/state/scrbddy/` on linux, never under `~/.scrbddy/`. Putting a key
+  beside the ciphertext would make a shared or synced database readable again.
+- **Expiry destroys the epoch key, not just the rows.** Keys are per 30-day window.
+  Deleting `secret_vault` rows leaves ciphertext in SQLite's freelist and write-ahead log,
+  and cannot reach a backup taken last week. Destroying the key erases all of it at once.
+- **Sealing is gated on `!dryRun`, inside the redactor.** `install` ends in a full-corpus
+  dry run; sealing there would vault every credential on the machine while modifying no
+  files. The gate belongs where the plaintext is, not in the caller.
+- **A run that cannot seal redacts nothing.** The vault is probed once at run start; an
+  unavailable vault fails the whole run rather than producing edits the user believes are
+  reversible.
 - **Record state after the write.** The `files` row must hold post-redaction mtime and
   size. Pre-write values re-scan the file forever.
 - **Ruleset changes re-scan everything.** Each `files` row carries the `ruleset_hash` it

@@ -11,15 +11,17 @@ import { NodeContext, NodeRuntime } from "@effect/platform-node"
 import { SqlClient } from "@effect/sql"
 import { Cause, Clock, Config, Console, type Context, Effect, Layer, Option, Schema } from "effect"
 import type { ParseError } from "effect/ParseResult"
-import { Audit, auditLive } from "./Audit.js"
+import { Audit, auditLive, type RollbackCandidate } from "./Audit.js"
 import { databaseLive } from "./Database.js"
 import { Redactor, redactorLive } from "./Redactor.js"
+import { Restore, restoreLive, type RestoreOutcome } from "./Restore.js"
 import { Scanner, scannerLive } from "./Scanner.js"
 import { ScanState, scanStateLive } from "./ScanState.js"
 import { scheduleLive, ScheduleService } from "./Schedule.js"
 import { SourceRegistry, sourceRegistryLive, sources } from "./Sources.js"
-import { ScanFailure } from "./domain/errors.js"
-import { refusalReason, type Redaction, type RedactionOutcome, type Refusal, type RefusalReason  } from "./domain/findings.js"
+import { Vault, vaultLive, type VaultBackend } from "./Vault.js"
+import { ScanFailure, VaultUnavailable } from "./domain/errors.js"
+import { refusalReason, type RedactionOutcome, type Refusal, type RefusalReason  } from "./domain/findings.js"
 import { sourceKind, type DetectedSource, type SourceKind  } from "./domain/sources.js"
 import type { RotationEntry, SourceStatus } from "./domain/state.js"
 
@@ -96,6 +98,12 @@ const historyRow = Schema.Struct({
   state: Schema.String
 })
 
+/** A `redactions` row narrowed to the hint a rollback listing prints beside a candidate. */
+const hintRow = Schema.Struct({ id: Schema.Number, hint: Schema.String })
+
+/** A single aggregate count. */
+const countRow = Schema.Struct({ count: Schema.Number })
+
 /** The freshness window as it is stored: a positive whole number of seconds. */
 const freshnessSetting = Schema.NumberFromString.pipe(Schema.int(), Schema.positive())
 
@@ -112,6 +120,8 @@ const decodeFileErrors = Schema.decodeUnknown(Schema.Array(fileErrorRow))
 const decodeScanned = Schema.decodeUnknown(Schema.Array(scannedRow))
 const decodeSourceFindings = Schema.decodeUnknown(Schema.Array(sourceFindingRow))
 const decodeHistory = Schema.decodeUnknown(Schema.Array(historyRow))
+const decodeHints = Schema.decodeUnknown(Schema.Array(hintRow))
+const decodeCounts = Schema.decodeUnknown(Schema.Array(countRow))
 const decodeFreshness = Schema.decodeUnknown(freshnessSetting)
 const decodeAbsolutePath = Schema.decodeUnknown(absolutePath)
 
@@ -400,26 +410,6 @@ const fileState = (deps: ScanDeps, target: string) =>
   Effect.map(deps.fs.stat(target), (info) => ({ mtimeMs: mtimeMillis(info), size: Number(info.size) }))
 
 /**
- * Writes one file's redactions to the audit trail. Each row is inserted `pending`
- * and promoted once it is stored, so a crash between the two leaves a visible
- * over-report rather than a rewritten file nobody recorded.
- *
- * @param deps The services this run drives.
- * @param ctx What this run holds constant.
- * @param redactions The redactions the redactor reported.
- * @returns An effect that completes once every row is recorded.
- */
-const recordRedactions = (deps: ScanDeps, ctx: ScanContext, redactions: readonly Redaction[]) =>
-  Effect.forEach(
-    redactions,
-    (redaction) =>
-      deps.audit
-        .recordPending(ctx.runId, redaction, ctx.dryRun)
-        .pipe(Effect.flatMap((id) => deps.audit.promote(id))),
-    { concurrency: 1, discard: true }
-  )
-
-/**
  * Records a file that was not examined. Every refusal becomes a `file_errors` row
  * and a warning, never a silent pass that later renders green.
  *
@@ -437,10 +427,12 @@ const recordRefusal = (deps: ScanDeps, ctx: ScanContext, refusal: Refusal) =>
   })
 
 /**
- * Settles one file after the redactor has returned. The `files` row is written
- * only by a run that applies, and only from post-write mtime and size: pre-write
- * values re-queue the file forever, and a dry run that cached them would mark the
- * whole corpus clean before anything had been touched.
+ * Settles one file after the redactor has returned. The redaction rows are written by
+ * the redactor itself, inside the swap, so the sealed secret and the row naming it land
+ * together; what is left here is the `files` row. It is written only by a run that
+ * applies, and only from post-write mtime and size: pre-write values re-queue the file
+ * forever, and a dry run that cached them would mark the whole corpus clean before
+ * anything had been touched.
  *
  * @param deps The services this run drives.
  * @param ctx What this run holds constant.
@@ -454,7 +446,6 @@ const settle = (deps: ScanDeps, ctx: ScanContext, target: ScanTarget, outcome: R
     if (refusal !== undefined) {
       return yield* recordRefusal(deps, ctx, refusal)
     }
-    yield* recordRedactions(deps, ctx, outcome.redactions)
     if (!ctx.dryRun) {
       const after = yield* fileState(deps, target.path)
       yield* deps.state.record({
@@ -496,6 +487,7 @@ const scanOne = (deps: ScanDeps, ctx: ScanContext, target: ScanTarget) =>
     }
     const findings = yield* deps.scanner.scanPath(target.path)
     const outcome = yield* deps.redactor.redactFile({
+      runId: ctx.runId,
       path: target.path,
       kind: target.kind,
       sourceId: target.sourceId,
@@ -510,7 +502,9 @@ const scanOne = (deps: ScanDeps, ctx: ScanContext, target: ScanTarget) =>
  * Isolates one file's failures. A file that cannot be stat'd, scanned, or written
  * is recorded against the run and left alone; the rest of the corpus still runs.
  * A database failure is deliberately not caught here, because it is not local to
- * one file and the run has nowhere left to record anything.
+ * one file and the run has nowhere left to record anything. Neither is a vault
+ * failure: one key store that stopped answering would otherwise write a refusal per
+ * file, and the run would keep rewriting files it could no longer seal.
  *
  * @param deps The services this run drives.
  * @param ctx What this run holds constant.
@@ -612,6 +606,61 @@ const reportScan = (dryRun: boolean, queued: number, summary: RunSummary) =>
   })
 
 /**
+ * Establishes that sealing works before anything is scanned or rewritten.
+ *
+ * A vault that cannot supply a key fails the whole run, once, before the first
+ * subprocess and the first file. Handling it per file would be wrong twice over: one
+ * global cause would write a `file_errors` row against every path, and every file it
+ * let through would be rewritten with no sealed copy behind it.
+ *
+ * The one tag the probe can fail with is caught by name and re-raised as itself with the
+ * consequence spelled out, so the reason the user reads says what the run did about it.
+ *
+ * @param vault The key store.
+ * @returns The backend that answered.
+ */
+const probeVault = (
+  vault: Context.Tag.Service<Vault>
+): Effect.Effect<VaultBackend, VaultUnavailable> =>
+  vault.probe().pipe(
+    Effect.catchTag("VaultUnavailable", (error) =>
+      Effect.fail(
+        new VaultUnavailable({
+          backend: error.backend,
+          reason:
+            `${error.reason}; nothing was scanned. Redaction cannot be undone without the ` +
+            `vault, so the run refuses rather than making edits it cannot reverse`
+        })
+      ))
+  )
+
+/**
+ * Drops ciphertext past its retention window, then destroys the epoch keys nothing is
+ * sealed under any more.
+ *
+ * Destroying the key is what actually erases those secrets: a DELETE leaves the
+ * ciphertext in SQLite's freelist and its write-ahead log, and in every backup already
+ * taken of both.
+ *
+ * @param audit The audit trail.
+ * @param vault The key store.
+ * @returns An effect that completes once expired secrets are unrecoverable.
+ */
+const purgeExpiredSecrets = Effect.fn("purgeExpiredSecrets")(function* (
+  audit: Context.Tag.Service<Audit>,
+  vault: Context.Tag.Service<Vault>
+) {
+  const spent = yield* audit.purgeExpiredVault(yield* nowIso)
+  yield* Effect.forEach(spent, (keyId) => vault.destroyEpoch(keyId), {
+    concurrency: 1,
+    discard: true
+  })
+  yield* spent.length === 0
+    ? Effect.void
+    : Effect.logInfo(`destroyed ${spent.length} expired vault key(s): ${spent.join(", ")}`)
+})
+
+/**
  * One scan, end to end: open a run row, walk the selected files, and close it.
  * The lock is taken by the caller, so this never runs beside another pass.
  */
@@ -623,16 +672,20 @@ const scanPipeline = Effect.fn("scanPipeline")(function* (input: ScanRequest) {
     audit: yield* Audit,
     state: yield* ScanState
   }
+  const vault = yield* Vault
   const registry = yield* SourceRegistry
   const only = yield* validateOnly(input.source)
   const settings = yield* loadSettings()
   const freshnessSeconds = yield* freshnessOf(settings)
+  yield* probeVault(vault)
   const rulesetHash = yield* deps.scanner.rulesetHash("jsonl")
   const rulesetHashByKind = {
     jsonl: rulesetHash,
     text: yield* deps.scanner.rulesetHash("text")
   } as const
   const runId = yield* deps.audit.startRun({ dryRun: input.dryRun, rulesetHash })
+  yield* deps.audit.reconcileStalePending(runId)
+  yield* purgeExpiredSecrets(deps.audit, vault)
   const detected = yield* registry.detect()
   const custom = yield* loadCustomPaths()
   const targets = selectTargets({ detected, custom, settings, only })
@@ -875,6 +928,28 @@ const scheduleText = (schedule: Context.Tag.Service<ScheduleService>): Effect.Ef
   )
 
 /**
+ * Names the vault backend in words. The two are not equally strong — the keychain holds
+ * the key where the login session gates it, the file backend in a 0600 file that
+ * anything running as this user can read — and a status display that named neither
+ * would imply they were the same thing.
+ *
+ * The probe is deliberate rather than a platform guess: it reports the backend a scan
+ * would actually get, and says so when a scan would get none.
+ *
+ * @param vault The key store.
+ * @returns The line describing the backend in use.
+ */
+const vaultText = (vault: Context.Tag.Service<Vault>): Effect.Effect<string> =>
+  vault.probe().pipe(
+    Effect.map((backend) =>
+      backend === "keychain"
+        ? "keychain (login keychain)"
+        : "file (a 0600 key file, weaker than the keychain)"),
+    Effect.catchTag("VaultUnavailable", (error) =>
+      Effect.succeed(`unavailable: ${error.reason}; a scan refuses to run`))
+  )
+
+/**
  * Renders how a source is labelled, marking the ones a scan skips.
  *
  * @param settings The effective settings.
@@ -983,6 +1058,7 @@ const runStatus = Effect.fn("runStatus")(function* () {
   const scanner = yield* Scanner
   const audit = yield* Audit
   const schedule = yield* ScheduleService
+  const vault = yield* Vault
   const settings = yield* loadSettings()
   const view: StatusView = {
     scanned: yield* scannedPaths(yield* rulesetHashOption(scanner)),
@@ -1008,6 +1084,11 @@ const runStatus = Effect.fn("runStatus")(function* () {
   yield* Console.log("SETTINGS")
   yield* Console.log(`  freshnessSeconds  ${freshness}`)
   yield* Console.log(`  disabled sources  ${disabledList(settings)}`)
+  yield* Console.log(`  vault backend     ${yield* vaultText(vault)}`)
+  yield* Console.log(
+    `  recoverable       ${yield* audit.vaultCount()} redaction(s); ` +
+      `"scrbddy rollback --list" shows until when`
+  )
   yield* Console.log("")
   yield* Console.log(lastRunLine(yield* audit.lastRun()))
   yield* renderRotationBlock(yield* audit.rotationList())
@@ -1067,16 +1148,53 @@ const renderHistory = Effect.fn("renderHistory")(function* (
 })
 
 /**
- * Deletes audit rows older than the cutoff. Children go first so the run rows they
- * reference can be removed without breaking the foreign key, and a run still
- * holding rows is kept.
+ * Counts the redactions a prune is about to make permanent.
+ *
+ * @param cutoff The ISO-8601 instant rows are pruned before.
+ * @returns How many rows older than the cutoff still have a sealed secret behind them.
+ */
+const recoverableBefore = Effect.fn("recoverableBefore")(function* (cutoff: string) {
+  const sql = yield* SqlClient.SqlClient
+  const rows = yield* sql`
+    SELECT COUNT(*) AS count
+    FROM redactions r
+    JOIN secret_vault v ON v.token = r.token
+    WHERE r.ts < ${cutoff}
+  `
+  const counts = yield* decodeCounts(rows).pipe(
+    Effect.catchTag("ParseError", undecodable("redactions"))
+  )
+  const first = counts[0]
+  return first === undefined ? 0 : first.count
+})
+
+/**
+ * Deletes audit rows older than the cutoff, and says what recoverability that costs
+ * before it costs it.
+ *
+ * Sealed secrets go first. `secret_vault` is keyed by token and holds no foreign key,
+ * so deleting the redactions naming those tokens would leave ciphertext behind that
+ * nothing can reach, undo, or account for. The rest follows the same order for the
+ * usual reason: children before the run rows they reference, and a run still holding
+ * rows is kept.
  */
 const pruneOlderThan = Effect.fn("pruneOlderThan")(function* (days: number) {
   const sql = yield* SqlClient.SqlClient
   const now = yield* Clock.currentTimeMillis
   const cutoff = new Date(now - days * MS_PER_DAY).toISOString()
+  const losing = yield* recoverableBefore(cutoff)
+  yield* Console.log(
+    `${losing} redaction(s) recorded before ${cutoff} lose their sealed copy and stop ` +
+      `being recoverable`
+  )
   yield* sql.withTransaction(
     Effect.gen(function* () {
+      yield* sql`
+        DELETE FROM secret_vault
+        WHERE token IN (
+          SELECT token FROM redactions WHERE ts < ${cutoff} AND token IS NOT NULL
+        )
+      `
       yield* sql`DELETE FROM redactions WHERE ts < ${cutoff}`
       yield* sql`DELETE FROM file_errors WHERE ts < ${cutoff}`
       yield* sql`
@@ -1107,6 +1225,249 @@ const runAudit = Effect.fn("runAudit")(function* (input: {
     return
   }
   yield* renderHistory(input.rule, since)
+})
+
+/** What a recorded redaction is worth now, judged without opening its ciphertext. */
+type RecoveryState = "recoverable" | "expired" | "key-missing"
+
+/** What `rollback` was asked to do. */
+interface RollbackRequest {
+  readonly list: boolean
+  readonly run: Option.Option<number>
+  readonly path: Option.Option<string>
+  readonly id: Option.Option<number>
+}
+
+/** Which recorded redactions one rollback covers. */
+interface RollbackScope {
+  readonly runId?: number
+  readonly path?: string
+  readonly redactionId?: number
+}
+
+/**
+ * Works out which redactions the invocation names.
+ *
+ * An unfiltered rollback would put every sealed secret in the database back on disk, so
+ * it is refused rather than read as "all". `--list` needs no selector, because a listing
+ * writes nothing.
+ *
+ * @param input The parsed command line.
+ * @returns The scope to query candidates with.
+ */
+const rollbackScope = Effect.fn("rollbackScope")(function* (input: RollbackRequest) {
+  const chosen = [
+    Option.isSome(input.run),
+    Option.isSome(input.path),
+    Option.isSome(input.id)
+  ].filter((selected) => selected).length
+  if (chosen > 1) {
+    return yield* new InputInvalid({
+      what: "rollback",
+      reason: "pass exactly one of --run, --path, and --id"
+    })
+  }
+  if (chosen === 0 && !input.list) {
+    return yield* new InputInvalid({
+      what: "rollback",
+      reason:
+        "name what to undo with --run, --path, or --id; " +
+        `"scrbddy rollback --list" shows what is recoverable`
+    })
+  }
+  const target = yield* Option.match(input.path, {
+    onNone: (): Effect.Effect<Option.Option<string>, InputInvalid, Path.Path> =>
+      Effect.succeed(Option.none()),
+    onSome: (raw): Effect.Effect<Option.Option<string>, InputInvalid, Path.Path> =>
+      Effect.map(normalisePath(raw), Option.some)
+  })
+  const scope: RollbackScope = {
+    ...(Option.isSome(input.run) ? { runId: input.run.value } : {}),
+    ...(Option.isSome(target) ? { path: target.value } : {}),
+    ...(Option.isSome(input.id) ? { redactionId: input.id.value } : {})
+  }
+  return scope
+})
+
+/**
+ * Reads the hint recorded against each candidate. A rollback candidate carries only what
+ * an open needs, and a listing has to name the key the way a provider console does.
+ *
+ * @param ids The redaction ids being listed.
+ * @returns The hint recorded for each id.
+ */
+const hintsFor = Effect.fn("hintsFor")(function* (ids: readonly number[]) {
+  if (ids.length === 0) {
+    return new Map<number, string>()
+  }
+  const sql = yield* SqlClient.SqlClient
+  const rows = yield* sql`SELECT id, hint FROM redactions WHERE ${sql.in("id", ids)}`
+  const decoded = yield* decodeHints(rows).pipe(
+    Effect.catchTag("ParseError", undecodable("redactions"))
+  )
+  const entries: ReadonlyArray<readonly [number, string]> = decoded.map((row) => [row.id, row.hint])
+  return new Map(entries)
+})
+
+/**
+ * Judges one candidate without opening it. Decrypting to render a listing would put a
+ * plaintext credential in memory for a command whose whole job is to report.
+ *
+ * @param vault The key store.
+ * @param candidate The recorded redaction.
+ * @param nowMs The current wall-clock milliseconds.
+ * @returns Whether the sealed secret can still be recovered.
+ */
+const recoveryStateOf = (
+  vault: Context.Tag.Service<Vault>,
+  candidate: RollbackCandidate,
+  nowMs: number
+): Effect.Effect<RecoveryState> =>
+  Effect.map(vault.hasKey(candidate.keyId, candidate.keyFingerprint), (present) => {
+    if (present) {
+      return "recoverable"
+    }
+    return Date.parse(candidate.expiresAt) <= nowMs ? "expired" : "key-missing"
+  })
+
+/**
+ * Renders one candidate of the rollback listing.
+ *
+ * @param candidate The recorded redaction.
+ * @param hint The elided key the redaction removed.
+ * @param state Whether its sealed secret can still be recovered.
+ * @returns The rendered line.
+ */
+const candidateLine = (
+  candidate: RollbackCandidate,
+  hint: string,
+  state: RecoveryState
+): string =>
+  `  ${padCount(candidate.redactionId, 6)}  ${state.padEnd(13)}${candidate.rule.padEnd(26)}` +
+  `${hint.padEnd(22)}until ${candidate.expiresAt}  ${candidate.path}:${candidate.line}`
+
+/**
+ * Prints what is recoverable, and until when.
+ *
+ * @param vault The key store.
+ * @param candidates The redactions with ciphertext still behind them.
+ * @returns An effect that completes once the listing is printed.
+ */
+const renderRollbackList = Effect.fn("renderRollbackList")(function* (
+  vault: Context.Tag.Service<Vault>,
+  candidates: readonly RollbackCandidate[]
+) {
+  if (candidates.length === 0) {
+    yield* Console.log("nothing is recoverable; no sealed secret survives for what this names")
+    return
+  }
+  const hints = yield* hintsFor(candidates.map((candidate) => candidate.redactionId))
+  const nowMs = yield* Clock.currentTimeMillis
+  yield* Console.log("RECOVERABLE")
+  yield* Effect.forEach(
+    candidates,
+    (candidate) =>
+      Effect.flatMap(recoveryStateOf(vault, candidate, nowMs), (state) =>
+        Console.log(candidateLine(candidate, hints.get(candidate.redactionId) ?? "", state))),
+    { concurrency: 1, discard: true }
+  )
+  yield* Console.log("")
+  yield* Console.log(`  "scrbddy rollback --id <id>" undoes one; --run and --path undo a set`)
+})
+
+/**
+ * Renders one candidate's outcome. Every candidate gets a line whether or not it landed:
+ * a rollback that quietly restored half of what it was asked for reads as a success and
+ * is not one.
+ *
+ * @param outcome What the restore did with one candidate.
+ * @returns The rendered line.
+ */
+const restoreLine = (outcome: RestoreOutcome): string => {
+  const detail = outcome.detail === undefined ? "" : ` (${outcome.detail})`
+  return `  ${outcome.state.padEnd(13)}${padCount(outcome.redactionId, 6)}  ${outcome.path}${detail}`
+}
+
+/**
+ * Says when the restored secrets will be redacted again. Rollback puts a live credential
+ * back on disk, and the scan that removed it is still installed and still matches it.
+ *
+ * @param schedule The schedule service.
+ * @returns The warning to print after a restore.
+ */
+const reRedactionWarning = (
+  schedule: Context.Tag.Service<ScheduleService>
+): Effect.Effect<string> =>
+  schedule.status().pipe(
+    Effect.map((at) =>
+      Option.match(at, {
+        onNone: () =>
+          `no scan is scheduled, but the next "scrbddy scan" redacts them again`,
+        onSome: (time) => `the next scheduled scan runs at ${clockText(time)} and redacts them again`
+      })),
+    Effect.catchTag("ScheduleFailure", (error) =>
+      Effect.succeed(
+        `the schedule could not be read (${error.reason}); assume the next scan redacts them again`
+      ))
+  )
+
+/**
+ * Undoes the selected redactions and reports each one.
+ *
+ * The audit trail is marked only for the rows that actually landed, so a restore that
+ * missed can be retried. Each restored file's `files` row is then dropped: it describes
+ * the file as it stood before the restore, and nothing outside a run that applies may
+ * write a new one.
+ *
+ * @param candidates The redactions to undo.
+ * @returns An effect that completes once every outcome is reported.
+ */
+const applyRollback = Effect.fn("applyRollback")(function* (
+  candidates: readonly RollbackCandidate[]
+) {
+  const restore = yield* Restore
+  const audit = yield* Audit
+  const state = yield* ScanState
+  const schedule = yield* ScheduleService
+  if (candidates.length === 0) {
+    yield* Console.log(`nothing matched; "scrbddy rollback --list" shows what is recoverable`)
+    return
+  }
+  const outcomes = yield* restore.restore(candidates)
+  yield* Console.log("ROLLBACK")
+  yield* Effect.forEach(outcomes, (outcome) => Console.log(restoreLine(outcome)), {
+    concurrency: 1,
+    discard: true
+  })
+  const restored = new Set(
+    outcomes.filter((outcome) => outcome.state === "restored").map((outcome) => outcome.redactionId)
+  )
+  const landed = candidates.filter((candidate) => restored.has(candidate.redactionId))
+  yield* audit.markRolledBack(landed.map((candidate) => candidate.token))
+  const paths = [...new Set(landed.map((candidate) => candidate.path))]
+  yield* Effect.forEach(paths, (target) => state.forget(target), { concurrency: 1, discard: true })
+  yield* Console.log("")
+  yield* Console.log(`restored ${landed.length} of ${outcomes.length} across ${paths.length} file(s)`)
+  if (landed.length === 0) {
+    return
+  }
+  const warning = yield* reRedactionWarning(schedule)
+  yield* Console.log(`  ${paths.length} cached scan row(s) dropped; those files are read afresh`)
+  yield* Console.log(`  those secrets are plaintext on disk again, and ${warning}`)
+  yield* Console.log(`  rotate the credential, or run "scrbddy uninstall", before that happens`)
+})
+
+/** Answers `scrbddy rollback`: what is recoverable, or the undo itself. */
+const runRollback = Effect.fn("runRollback")(function* (input: RollbackRequest) {
+  const audit = yield* Audit
+  const vault = yield* Vault
+  const scope = yield* rollbackScope(input)
+  const candidates = yield* audit.rollbackCandidates(scope)
+  if (input.list) {
+    yield* renderRollbackList(vault, candidates)
+    return
+  }
+  yield* applyRollback(candidates)
 })
 
 /** Adds or re-kinds a custom path. */
@@ -1229,6 +1590,25 @@ const pruneOption = Cli.Options.integer("prune").pipe(
   Cli.Options.withDescription("Delete audit rows older than this many days")
 )
 
+const listOption = Cli.Options.boolean("list").pipe(
+  Cli.Options.withDescription("Show what is recoverable, and until when, without changing anything")
+)
+
+const runIdOption = Cli.Options.integer("run").pipe(
+  Cli.Options.optional,
+  Cli.Options.withDescription("Undo every redaction one run applied")
+)
+
+const rollbackPathOption = Cli.Options.text("path").pipe(
+  Cli.Options.optional,
+  Cli.Options.withDescription("Undo every redaction recorded against one file")
+)
+
+const redactionIdOption = Cli.Options.integer("id").pipe(
+  Cli.Options.optional,
+  Cli.Options.withDescription(`Undo one redaction, by the id "rollback --list" prints`)
+)
+
 const kindOption = Cli.Options.choice("kind", kindChoices).pipe(
   Cli.Options.withDescription("How the file is parsed and rewritten")
 )
@@ -1254,6 +1634,16 @@ const auditCommand = Cli.Command.make(
   { rotate: rotateOption, rule: ruleOption, since: sinceOption, prune: pruneOption },
   (config) => runAudit(config)
 ).pipe(Cli.Command.withDescription("Query the redaction history"))
+
+const rollbackCommand = Cli.Command.make(
+  "rollback",
+  { list: listOption, run: runIdOption, path: rollbackPathOption, id: redactionIdOption },
+  (config) => withScanLock(runRollback(config))
+).pipe(
+  Cli.Command.withDescription(
+    "Put a redacted secret back, while its sealed copy still exists"
+  )
+)
 
 const installCommand = Cli.Command.make("install", {}, () => runInstall()).pipe(
   Cli.Command.withDescription("Install the daily schedule, then run the first scan as a dry run")
@@ -1297,6 +1687,7 @@ const root = Cli.Command.make("scrbddy").pipe(
     statusCommand,
     scanCommand,
     auditCommand,
+    rollbackCommand,
     installCommand,
     uninstallCommand,
     pathCommand,
@@ -1312,12 +1703,18 @@ const cli = Cli.Command.run(root, { name: "scrbddy", version: VERSION })
  * places layers side by side, so databaseLive would never reach Audit and
  * NodeContext would never reach the layers that need a filesystem. Each step
  * feeds the layers above it and stays in the output.
+ *
+ * Order follows dependency, not alphabet: `vaultLive` sits below the redactor and the
+ * restore that both seal and open through it, and above the platform layer it takes its
+ * command executor and filesystem from.
  */
 const appLayer = scheduleLive.pipe(
+  Layer.provideMerge(restoreLive),
   Layer.provideMerge(redactorLive),
   Layer.provideMerge(scannerLive),
   Layer.provideMerge(sourceRegistryLive),
   Layer.provideMerge(scanStateLive),
+  Layer.provideMerge(vaultLive),
   Layer.provideMerge(auditLive),
   Layer.provideMerge(databaseLive),
   Layer.provideMerge(NodeContext.layer)
