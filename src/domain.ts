@@ -6,16 +6,16 @@
 import { Schema } from "effect"
 
 /** How a file is parsed and rewritten. Drives redaction strategy entirely. */
-export const SourceKind = Schema.Literal("jsonl", "text")
+export const sourceKind = Schema.Literal("jsonl", "text")
 
 /** Inferred file-kind type. */
-export type SourceKind = typeof SourceKind.Type
+export type SourceKind = typeof sourceKind.Type
 
 /** Platforms this tool supports. */
-export const Platform = Schema.Literal("darwin", "linux")
+export const platform = Schema.Literal("darwin", "linux")
 
 /** Inferred platform type. */
-export type Platform = typeof Platform.Type
+export type Platform = typeof platform.Type
 
 /** One harness or shell whose history may hold credentials. */
 export interface Source {
@@ -34,7 +34,7 @@ export interface DetectedSource {
 }
 
 /** A gitleaks finding, decoded at the process boundary. */
-export const Finding = Schema.Struct({
+export const finding = Schema.Struct({
   RuleID: Schema.String,
   File: Schema.String,
   StartLine: Schema.Number,
@@ -45,10 +45,10 @@ export const Finding = Schema.Struct({
 })
 
 /** Inferred finding type. */
-export type Finding = typeof Finding.Type
+export type Finding = typeof finding.Type
 
 /** Why a file was refused. Each becomes a file_errors row and a partial status. */
-export const RefusalReason = Schema.Literal(
+export const refusalReason = Schema.Literal(
   "symlink",
   "non-utf8",
   "functional-secret",
@@ -59,7 +59,7 @@ export const RefusalReason = Schema.Literal(
 )
 
 /** Inferred refusal type. */
-export type RefusalReason = typeof RefusalReason.Type
+export type RefusalReason = typeof refusalReason.Type
 
 /** A file that was not examined, and why. */
 export interface Refusal {
@@ -136,6 +136,15 @@ export class ScheduleFailure extends Schema.TaggedError<ScheduleFailure>()("Sche
 export class ExecutableMissing extends Schema.TaggedError<ExecutableMissing>()("ExecutableMissing", {
   name: Schema.String
 }) {}
+
+/**
+ * Identity of the current redaction and parsing behaviour. `Scanner` folds it into the
+ * ruleset hash, so bumping it marks every previously clean file stale and re-scans the
+ * corpus. Bump it whenever how a file is parsed or rewritten changes, even if the rule
+ * allowlist does not — otherwise an upgrade that changes redaction silently finds
+ * nothing, because every file is still cached as clean.
+ */
+export const REDACTOR_VERSION = 1
 
 /**
  * Replacement text written in place of a secret.
