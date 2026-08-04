@@ -135,7 +135,8 @@ Grounded in the storage locations researched and verified on this machine:
 | `copilot` | jsonl | `~/.copilot/**` |
 | `aider` | text | `~/.aider.chat.history.md`, `~/.aider.input.history` |
 | `gemini` | jsonl | `~/.gemini/tmp/**` |
-| `zsh` | text | `~/.zsh_history`; `~/.zsh_sessions/*.history` (darwin only) |
+| `zsh` | text | `~/.zsh_history` |
+| `zsh-sessions` | text | `~/.zsh_sessions/*.history` (darwin only) |
 | `bash` | text | `~/.bash_history`, `~/.sh_history` |
 | `fish` | text | `~/.local/share/fish/fish_history` |
 | `repl` | text | `~/.python_history`, `~/.node_repl_history`, `~/.psql_history`, `~/.sqlite_history`, `~/.mysql_history`, `~/.irb_history` |
