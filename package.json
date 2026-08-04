@@ -5,7 +5,7 @@
   "description": "Scans coding-agent transcripts and shell history for credentials, redacts them, and records what to rotate",
   "type": "module",
   "bin": {
-    "scrbddy": "./dist/main.js"
+    "scrbddy": "./dist/bin.js"
   },
   "engines": {
     "node": ">=22"

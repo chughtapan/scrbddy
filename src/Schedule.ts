@@ -106,20 +106,8 @@ interface LogPaths {
   readonly error: string
 }
 
-/** A located crontab block, as inclusive line indices of its two delimiters. */
-interface BlockRange {
-  readonly begin: number
-  readonly end: number
-}
-
-/**
- * Rewrites a platform failure as a ScheduleFailure. Each variant is handled by
- * tag so the reason names what actually went wrong rather than "io error".
- *
- * @param step What the schedule was doing when it failed.
- * @param effect The platform effect to rewrite.
- * @returns The same effect with a ScheduleFailure error channel.
- */
+// Rewrites a platform failure as a ScheduleFailure. Each variant is handled by tag so
+// the reason names what actually went wrong rather than "io error".
 const asScheduleFailure = <A, R>(
   step: string,
   effect: Effect.Effect<A, PlatformError, R>
@@ -131,16 +119,9 @@ const asScheduleFailure = <A, R>(
     })
   )
 
-/**
- * Runs a subprocess to completion and collects both output streams. They are
- * read while the process runs because an unread pipe fills at 64 KiB and would
- * stall a command that writes more than that.
- *
- * @param executor The platform command executor.
- * @param label How the command is named in a failure reason.
- * @param command The command to run.
- * @returns The exit code and both captured streams.
- */
+// Runs a subprocess to completion, collecting both output streams. They are read while
+// the process runs because an unread pipe fills at 64 KiB and would stall a command that
+// writes more than that.
 const runProcess = (
   executor: CommandExecutor.CommandExecutor,
   label: string,
@@ -166,47 +147,23 @@ const runProcess = (
     })
   )
 
-/**
- * Reports whether a path is a regular file carrying an execute bit. A path that
- * cannot be stat'd is not executable rather than an error, because PATH entries
- * routinely name directories that do not exist.
- *
- * @param fs The platform filesystem.
- * @param target An absolute path.
- * @returns True when the path is an executable regular file.
- */
+// A path that cannot be stat'd is an absent one rather than an error, because PATH
+// entries routinely name directories that do not exist.
+const statInfo = (
+  fs: FileSystem.FileSystem,
+  target: string
+): Effect.Effect<Option.Option<FileSystem.File.Info>> =>
+  Effect.orElseSucceed(Effect.map(fs.stat(target), Option.some), () => Option.none())
+
 const isExecutableFile = (fs: FileSystem.FileSystem, target: string): Effect.Effect<boolean> =>
-  fs.stat(target).pipe(
-    Effect.map((info) => info.type === "File" && (info.mode & executeBits) !== 0),
-    Effect.catchTags({
-      BadArgument: () => Effect.succeed(false),
-      SystemError: () => Effect.succeed(false)
-    })
+  Effect.map(
+    statInfo(fs, target),
+    Option.exists((info) => info.type === "File" && (info.mode & executeBits) !== 0)
   )
 
-/**
- * Reports whether a path is a regular file.
- *
- * @param fs The platform filesystem.
- * @param target An absolute path.
- * @returns True when the path is a regular file.
- */
 const isRegularFile = (fs: FileSystem.FileSystem, target: string): Effect.Effect<boolean> =>
-  fs.stat(target).pipe(
-    Effect.map((info) => info.type === "File"),
-    Effect.catchTags({
-      BadArgument: () => Effect.succeed(false),
-      SystemError: () => Effect.succeed(false)
-    })
-  )
+  Effect.map(statInfo(fs, target), Option.exists((info) => info.type === "File"))
 
-/**
- * Finds the first executable named `name` on the search path.
- *
- * @param deps The services and process-wide values.
- * @param name The bare executable name to look for.
- * @returns The absolute path of the first match, or none.
- */
 const searchForExecutable = (deps: Deps, name: string): Effect.Effect<Option.Option<string>> =>
   Effect.findFirst(
     deps.searchPath
@@ -216,30 +173,15 @@ const searchForExecutable = (deps: Deps, name: string): Effect.Effect<Option.Opt
     (candidate) => isExecutableFile(deps.fs, candidate)
   )
 
-/**
- * Turns an optional resolution into a required one.
- *
- * @param name The executable that had to resolve.
- * @param candidate The resolution result.
- * @returns The absolute path, or ExecutableMissing.
- */
 const requireExecutable = (
   name: string,
   candidate: Option.Option<string>
 ): Effect.Effect<string, ExecutableMissing> =>
-  Option.match(candidate, {
-    onNone: (): Effect.Effect<string, ExecutableMissing> => Effect.fail(new ExecutableMissing({ name })),
-    onSome: (resolved): Effect.Effect<string, ExecutableMissing> => Effect.succeed(resolved)
-  })
+  Option.isNone(candidate) ? new ExecutableMissing({ name }) : Effect.succeed(candidate.value)
 
-/**
- * Resolves the node interpreter. The running interpreter is preferred because it
- * is already an absolute path to the binary this process started under; a search
- * of PATH is the fallback for when that binary has since been replaced.
- *
- * @param deps The services and process-wide values.
- * @returns The absolute path of a usable node binary.
- */
+// The running interpreter is preferred because it is already an absolute path to the
+// binary this process started under; a search of PATH is the fallback for when that
+// binary has since been replaced.
 const resolveNode = (deps: Deps): Effect.Effect<string, ExecutableMissing> =>
   Effect.gen(function* () {
     const running = process.execPath
@@ -250,16 +192,10 @@ const resolveNode = (deps: Deps): Effect.Effect<string, ExecutableMissing> =>
     return yield* requireExecutable("node", yield* searchForExecutable(deps, "node"))
   })
 
-/**
- * Resolves the module a schedule entry hands to node. It is derived from this
- * module's own location rather than from how the process was launched, so the
- * entry names the installed build and never the npm shim, which a later install
- * may relink. An absent sibling build refuses the install rather than writing an
- * entry that would fail every night.
- *
- * @param deps The services and process-wide values.
- * @returns The absolute path of the built scrbddy entrypoint.
- */
+// The module a schedule entry hands to node is derived from this module's own location
+// rather than from how the process was launched, so the entry names the installed build
+// and never the npm shim, which a later install may relink. An absent sibling build
+// refuses the install rather than writing an entry that would fail every night.
 const resolveEntrypoint = (deps: Deps): Effect.Effect<string, ExecutableMissing> =>
   Effect.gen(function* () {
     const here = decodeURIComponent(new URL(import.meta.url).pathname)
@@ -271,62 +207,31 @@ const resolveEntrypoint = (deps: Deps): Effect.Effect<string, ExecutableMissing>
     return candidate
   })
 
-/**
- * Builds the PATH a schedule entry runs under, leading with the directories the
- * resolved executables actually live in.
- *
- * @param deps The services and process-wide values.
- * @param node The absolute node path.
- * @param gitleaks The absolute gitleaks path.
- * @returns A colon-separated PATH with no duplicate entries.
- */
+// The PATH a schedule entry runs under leads with the directories the resolved
+// executables actually live in. Duplicates are dropped.
 const entryPathFor = (deps: Deps, node: string, gitleaks: string): string =>
   Array.from(
     new Set([deps.path.dirname(node), deps.path.dirname(gitleaks), ...fallbackSearchPath])
   ).join(":")
 
-/**
- * Reports whether a string carries a control character. Such a path cannot be
- * written into a plist or a crontab line without changing what the entry means.
- *
- * @param value The string to inspect.
- * @returns True when any code point is a control character.
- */
+// A control character cannot be written into a plist or a crontab line without
+// changing what the entry means, so a path carrying one is refused outright.
 const hasControlCharacter = (value: string): boolean =>
-  Array.from(value).some((character) => {
-    const code = character.codePointAt(0) ?? 0
-    return code <= lastControlCode || code === deleteCode
-  })
+  Array.from(value, (character) => character.codePointAt(0) ?? 0)
+    .some((code) => code <= lastControlCode || code === deleteCode)
 
-/**
- * Refuses a resolved path that cannot be represented in a schedule entry.
- *
- * @param label What the path is, named in the failure reason.
- * @param value The path to check.
- * @returns Nothing, or a ScheduleFailure naming the offending path.
- */
-const requirePlainPath = (label: string, value: string) =>
-  Effect.gen(function* () {
-    if (hasControlCharacter(value)) {
-      yield* Effect.fail(
-        new ScheduleFailure({
-          reason: `${label} holds a control character and cannot be written into a schedule entry: ${
-            JSON.stringify(value)
-          }`
-        })
-      )
-    }
-  })
+const requirePlainPath = (label: string, value: string): Effect.Effect<void, ScheduleFailure> =>
+  hasControlCharacter(value)
+    ? new ScheduleFailure({
+      reason: `${label} holds a control character and cannot be written into a schedule entry: ${
+        JSON.stringify(value)
+      }`
+    })
+    : Effect.void
 
-/**
- * Resolves every executable a schedule entry depends on, refusing to proceed if
- * any is missing. Resolving all three up front is the point of the module: a
- * schedule installed against an unresolvable interpreter reports success now and
- * finds nothing forever.
- *
- * @param deps The services and process-wide values.
- * @returns The absolute paths and the PATH the entry will run under.
- */
+// Resolving all three executables up front is the point of the module: a schedule
+// installed against an unresolvable interpreter reports success now and finds nothing
+// forever, so anything missing refuses the whole install.
 const resolveAll = (deps: Deps): Effect.Effect<Resolved, ScheduleFailure | ExecutableMissing> =>
   Effect.gen(function* () {
     const node = yield* resolveNode(deps)
@@ -338,12 +243,6 @@ const resolveAll = (deps: Deps): Effect.Effect<Resolved, ScheduleFailure | Execu
     return { node, entrypoint, gitleaks, entryPath: entryPathFor(deps, node, gitleaks) }
   })
 
-/**
- * Names the log files a scheduled scan writes.
- *
- * @param deps The services and process-wide values.
- * @returns The log directory and the two log file paths.
- */
 const logPathsFor = (deps: Deps): LogPaths => {
   const directory = deps.path.join(deps.home, ".scrbddy", "log")
   return {
@@ -353,38 +252,19 @@ const logPathsFor = (deps: Deps): LogPaths => {
   }
 }
 
-/**
- * Creates the log directory at 0700, since scan output names the files scrbddy
- * touched.
- *
- * @param deps The services and process-wide values.
- * @returns Nothing, or a ScheduleFailure.
- */
+// The log directory is created at 0700, since scan output names the files scrbddy
+// touched.
 const ensureLogDirectory = (deps: Deps) =>
   asScheduleFailure(
     "create log directory",
     deps.fs.makeDirectory(logPathsFor(deps).directory, { recursive: true, mode: 0o700 })
   )
 
-/**
- * Escapes the characters that would otherwise be markup inside a plist string.
- *
- * @param value The text to escape.
- * @returns The text safe to place between plist string tags.
- */
 const escapeXml = (value: string): string =>
   value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
 
-/**
- * Renders the LaunchAgent property list. `RunAtLoad` is false because installing
- * a schedule must not start a scan of its own; `install` ends in an explicit dry
- * run instead.
- *
- * @param deps The services and process-wide values.
- * @param time When the scan runs each day.
- * @param resolved The absolute paths the entry names.
- * @returns The complete plist document.
- */
+// `RunAtLoad` is false because installing a schedule must not start a scan of its own;
+// `install` ends in an explicit dry run instead.
 const plistDocument = (deps: Deps, time: ScheduleTime, resolved: Resolved): string => {
   const logs = logPathsFor(deps)
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -426,11 +306,7 @@ const plistDocument = (deps: Deps, time: ScheduleTime, resolved: Resolved): stri
 `
 }
 
-/**
- * Reads the numeric user id whose GUI domain owns the LaunchAgent.
- *
- * @returns The current user id, or a ScheduleFailure.
- */
+// The GUI domain the LaunchAgent is loaded into is named by the numeric user id.
 const currentUserId = (): Effect.Effect<number, ScheduleFailure> => {
   const readUid = process.getuid
   if (readUid === undefined) {
@@ -439,23 +315,11 @@ const currentUserId = (): Effect.Effect<number, ScheduleFailure> => {
   return Effect.sync(() => readUid())
 }
 
-/**
- * Names the LaunchAgent plist.
- *
- * @param deps The services and process-wide values.
- * @returns The absolute plist path.
- */
 const plistPathFor = (deps: Deps): string =>
   deps.path.join(deps.home, "Library", "LaunchAgents", `${jobLabel}.plist`)
 
-/**
- * Unloads the job, tolerating the case where it was never loaded. Any other
- * failure is surfaced, because a job that stays loaded keeps running.
- *
- * @param deps The services and process-wide values.
- * @param uid The user id whose GUI domain holds the job.
- * @returns Nothing, or a ScheduleFailure.
- */
+// Unloading tolerates the case where the job was never loaded. Any other failure is
+// surfaced, because a job that stays loaded keeps running.
 const bootout = (deps: Deps, uid: number) =>
   Effect.gen(function* () {
     const command = PlatformCommand.make("launchctl", "bootout", `gui/${uid}/${jobLabel}`)
@@ -468,15 +332,8 @@ const bootout = (deps: Deps, uid: number) =>
     }
   })
 
-/**
- * Writes the plist and loads it. The job is booted out first so reinstalling at
- * a new time replaces the running job rather than colliding with it.
- *
- * @param deps The services and process-wide values.
- * @param time When the scan runs each day.
- * @param resolved The absolute paths the entry names.
- * @returns Nothing, or a ScheduleFailure.
- */
+// The job is booted out before the plist is loaded, so reinstalling at a new time
+// replaces the running job rather than colliding with it.
 const installLaunchd = (deps: Deps, time: ScheduleTime, resolved: Resolved) =>
   Effect.gen(function* () {
     const uid = yield* currentUserId()
@@ -498,13 +355,7 @@ const installLaunchd = (deps: Deps, time: ScheduleTime, resolved: Resolved) =>
     }
   })
 
-/**
- * Unloads the job and deletes its plist. An absent plist is already the desired
- * state, so uninstalling twice succeeds.
- *
- * @param deps The services and process-wide values.
- * @returns Nothing, or a ScheduleFailure.
- */
+// An absent plist is already the desired state, so uninstalling twice succeeds.
 const uninstallLaunchd = (deps: Deps) =>
   Effect.gen(function* () {
     const plistPath = plistPathFor(deps)
@@ -525,13 +376,6 @@ const hourPattern = /<key>Hour<\/key>\s*<integer>(\d+)<\/integer>/
 /** Matches the minute entry inside a calendar-interval dictionary. */
 const minutePattern = /<key>Minute<\/key>\s*<integer>(\d+)<\/integer>/
 
-/**
- * Validates an hour and minute read from an installed entry or from a caller.
- *
- * @param source Where the time was read from, named in the failure reason.
- * @param candidate The hour and minute as read.
- * @returns The validated schedule time, or a ScheduleFailure.
- */
 const readScheduleTime = (source: string, candidate: unknown): Effect.Effect<ScheduleTime, ScheduleFailure> =>
   decodeScheduleTime(candidate).pipe(
     Effect.catchTag(
@@ -540,13 +384,6 @@ const readScheduleTime = (source: string, candidate: unknown): Effect.Effect<Sch
     )
   )
 
-/**
- * Extracts the installed time from a LaunchAgent plist.
- *
- * @param plistPath The plist that was read, named in failure reasons.
- * @param document The plist's contents.
- * @returns The installed time, or a ScheduleFailure.
- */
 const parsePlistTime = (plistPath: string, document: string): Effect.Effect<ScheduleTime, ScheduleFailure> => {
   const interval = intervalPattern.exec(document)
   const block = interval === null ? "" : interval[1] ?? ""
@@ -558,12 +395,6 @@ const parsePlistTime = (plistPath: string, document: string): Effect.Effect<Sche
   return readScheduleTime(plistPath, { hour: Number(hour[1]), minute: Number(minute[1]) })
 }
 
-/**
- * Reports the time the LaunchAgent is installed for.
- *
- * @param deps The services and process-wide values.
- * @returns The installed time, or none when no plist exists.
- */
 const statusLaunchd = (deps: Deps): Effect.Effect<Option.Option<ScheduleTime>, ScheduleFailure> =>
   Effect.gen(function* () {
     const plistPath = plistPathFor(deps)
@@ -575,33 +406,16 @@ const statusLaunchd = (deps: Deps): Effect.Effect<Option.Option<ScheduleTime>, S
     return Option.some(yield* parsePlistTime(plistPath, document))
   })
 
-/**
- * Quotes a value for `/bin/sh`, the shell cron runs a command under.
- *
- * @param value The text to quote.
- * @returns The value as a single shell word.
- */
+// A single word for `/bin/sh`, the shell cron runs a command under.
 const shellQuote = (value: string): string => `'${value.replaceAll("'", quoteEscape)}'`
 
-/**
- * Escapes the percent sign, which cron turns into a newline before the shell
- * ever sees the command.
- *
- * @param value The command text to escape.
- * @returns The command text safe to place in a crontab line.
- */
+// The percent sign has to be escaped, since cron turns it into a newline before the
+// shell ever sees the command.
 const cronEscape = (value: string): string => value.replaceAll("%", "\\%")
 
-/**
- * Renders the crontab block scrbddy owns. PATH is set inline on the command
- * rather than as a crontab assignment line, because a crontab assignment applies
- * to every entry below it and would silently change how a neighbour runs.
- *
- * @param deps The services and process-wide values.
- * @param time When the scan runs each day.
- * @param resolved The absolute paths the entry names.
- * @returns The three lines of the managed block.
- */
+// PATH is set inline on the command rather than as a crontab assignment line, because a
+// crontab assignment applies to every entry below it and would silently change how a
+// neighbour runs.
 const cronBlock = (deps: Deps, time: ScheduleTime, resolved: Resolved): readonly string[] => {
   const logs = logPathsFor(deps)
   const command = [
@@ -613,75 +427,51 @@ const cronBlock = (deps: Deps, time: ScheduleTime, resolved: Resolved): readonly
   return [blockBegin, `${time.minute} ${time.hour} * * * ${cronEscape(command)}`, blockEnd]
 }
 
-/**
- * Splits crontab text into lines, tolerating carriage returns.
- *
- * @param text The crontab contents.
- * @returns The lines, without their terminators.
- */
-const splitLines = (text: string): readonly string[] =>
-  text.length === 0 ? [] : text.replaceAll("\r\n", "\n").split("\n")
+/** Matches the block's begin delimiter on a line of its own. */
+const beginPattern = /^[ \t]*# BEGIN scrbddy[ \t]*$/m
 
-/**
- * Drops trailing blank lines so repeated installs do not accumulate them.
- *
- * @param lines The lines to trim.
- * @returns The lines with trailing blanks removed.
- */
-const trimTrailingBlanks = (lines: readonly string[]): readonly string[] => {
-  const kept = [...lines]
-  while (kept.length > 0 && (kept[kept.length - 1] ?? "").trim().length === 0) {
-    kept.pop()
+/** Matches the managed block, from its begin delimiter through its end delimiter. */
+const blockPattern = /^[ \t]*# BEGIN scrbddy[ \t]*\n[\s\S]*?^[ \t]*# END scrbddy[ \t]*\n?/m
+
+// Drops the blank lines at the end of a crontab so a reinstall does not accumulate them.
+// The last line holding anything keeps its own trailing whitespace, since that line may
+// belong to a neighbour.
+const withoutTrailingBlanks = (text: string): string => {
+  const content = text.trimEnd()
+  if (content.length === 0) {
+    return ""
   }
-  return kept
+  const cut = text.indexOf("\n", content.length)
+  return cut < 0 ? text : text.slice(0, cut)
 }
 
-/**
- * Locates the managed block. A begin delimiter with no matching end is refused
- * rather than guessed at, because guessing means deleting a neighbour's entries.
- *
- * @param lines The crontab lines.
- * @returns The block's delimiter indices, or none when no block is present.
- */
-const locateBlock = (lines: readonly string[]): Effect.Effect<Option.Option<BlockRange>, ScheduleFailure> => {
-  const begin = lines.findIndex((line) => line.trim() === blockBegin)
-  if (begin === -1) {
-    return Effect.succeed(Option.none())
+// A begin delimiter with no matching end is refused rather than guessed at, because
+// guessing means deleting a neighbour's entries.
+const locateBlock = (text: string): Effect.Effect<Option.Option<string>, ScheduleFailure> => {
+  const found = blockPattern.exec(text)
+  if (found !== null) {
+    return Effect.succeed(Option.some(found[0]))
   }
-  const offset = lines.slice(begin + 1).findIndex((line) => line.trim() === blockEnd)
-  if (offset === -1) {
-    return new ScheduleFailure({
+  return beginPattern.test(text)
+    ? new ScheduleFailure({
       reason: `the crontab has "${blockBegin}" with no matching "${blockEnd}"; repair it by hand before installing`
     })
-  }
-  return Effect.succeed(Option.some({ begin, end: begin + 1 + offset }))
+    : Effect.succeed(Option.none())
 }
 
-/**
- * Removes the managed block, leaving every neighbouring entry untouched.
- *
- * @param lines The crontab lines.
- * @param range The block's delimiter indices.
- * @returns The lines outside the block.
- */
-const withoutBlock = (lines: readonly string[], range: BlockRange): readonly string[] => [
-  ...lines.slice(0, range.begin),
-  ...lines.slice(range.end + 1)
-]
+// Every line outside the managed block comes through untouched, less the blank lines
+// that trailed what is left.
+const withoutBlock = (text: string): string => withoutTrailingBlanks(text.replace(blockPattern, ""))
 
-/**
- * Reads the user crontab. A user with no crontab has an empty crontab, which is
- * the one nonzero exit that is not a failure.
- *
- * @param deps The services and process-wide values.
- * @returns The crontab contents, possibly empty.
- */
+// A user with no crontab has an empty crontab, which is the one nonzero exit that is not
+// a failure. Carriage returns are normalised on the way in, so the block is located and
+// rewritten against one line ending whatever the crontab arrived with.
 const readCrontab = (deps: Deps): Effect.Effect<string, ScheduleFailure> =>
   Effect.gen(function* () {
     const command = PlatformCommand.make("crontab", "-l")
     const outcome = yield* Effect.scoped(runProcess(deps.executor, "crontab -l", command))
     if (outcome.exitCode === 0) {
-      return outcome.stdout
+      return outcome.stdout.replaceAll("\r\n", "\n")
     }
     if (outcome.stderr.toLowerCase().includes("no crontab")) {
       return ""
@@ -691,13 +481,6 @@ const readCrontab = (deps: Deps): Effect.Effect<string, ScheduleFailure> =>
     )
   })
 
-/**
- * Replaces the user crontab with the given contents.
- *
- * @param deps The services and process-wide values.
- * @param content The complete crontab to install.
- * @returns Nothing, or a ScheduleFailure.
- */
 const writeCrontab = (deps: Deps, content: string) =>
   Effect.gen(function* () {
     const command = PlatformCommand.feed(PlatformCommand.make("crontab", "-"), content)
@@ -709,53 +492,36 @@ const writeCrontab = (deps: Deps, content: string) =>
     }
   })
 
-/**
- * Rewrites the managed block in place, preserving every other crontab entry.
- *
- * @param deps The services and process-wide values.
- * @param time When the scan runs each day.
- * @param resolved The absolute paths the entry names.
- * @returns Nothing, or a ScheduleFailure.
- */
+// The managed block is rewritten in place, preserving every other crontab entry.
 const installCron = (deps: Deps, time: ScheduleTime, resolved: Resolved) =>
   Effect.gen(function* () {
     yield* ensureLogDirectory(deps)
-    const lines = splitLines(yield* readCrontab(deps))
-    const located = yield* locateBlock(lines)
-    const kept = Option.match(located, {
-      onNone: () => lines,
-      onSome: (range) => withoutBlock(lines, range)
-    })
-    const next = [...trimTrailingBlanks(kept), ...cronBlock(deps, time, resolved)]
-    yield* writeCrontab(deps, `${next.join("\n")}\n`)
+    const existing = yield* readCrontab(deps)
+    // Locating the block is what refuses a crontab whose block was opened and never
+    // closed; the removal below cannot tell that case from having no block at all.
+    yield* locateBlock(existing)
+    const kept = withoutBlock(existing)
+    const block = cronBlock(deps, time, resolved).join("\n")
+    yield* writeCrontab(deps, kept.length === 0 ? `${block}\n` : `${kept}\n${block}\n`)
   })
 
-/**
- * Removes the managed block. A crontab without one is left exactly as it is, so
- * uninstalling never creates an empty crontab for a user who had none.
- *
- * @param deps The services and process-wide values.
- * @returns Nothing, or a ScheduleFailure.
- */
+// A crontab holding no managed block is left exactly as it is, so uninstalling never
+// creates an empty crontab for a user who had none.
 const uninstallCron = (deps: Deps) =>
   Effect.gen(function* () {
-    const lines = splitLines(yield* readCrontab(deps))
-    const located = yield* locateBlock(lines)
-    const remaining = Option.map(located, (range) => trimTrailingBlanks(withoutBlock(lines, range)))
-    yield* Option.match(remaining, {
-      onNone: () => Effect.void,
-      onSome: (kept) => writeCrontab(deps, kept.length === 0 ? "" : `${kept.join("\n")}\n`)
-    })
+    const existing = yield* readCrontab(deps)
+    if (Option.isNone(yield* locateBlock(existing))) {
+      return
+    }
+    const kept = withoutBlock(existing)
+    yield* writeCrontab(deps, kept.length === 0 ? "" : `${kept}\n`)
   })
 
-/**
- * Extracts the installed time from the managed block's entry line.
- *
- * @param body The block's lines, between its delimiters.
- * @returns The installed time, or a ScheduleFailure.
- */
-const parseCronTime = (body: readonly string[]): Effect.Effect<ScheduleTime, ScheduleFailure> => {
-  const entry = body.find((line) => line.trim().length > 0 && !line.trim().startsWith("#"))
+const parseCronTime = (block: string): Effect.Effect<ScheduleTime, ScheduleFailure> => {
+  const entry = block.split("\n").find((line) => {
+    const text = line.trim()
+    return text.length > 0 && !text.startsWith("#")
+  })
   const fields = entry === undefined ? [] : entry.trim().split(/\s+/)
   const minute = fields[0]
   const hour = fields[1]
@@ -765,109 +531,58 @@ const parseCronTime = (body: readonly string[]): Effect.Effect<ScheduleTime, Sch
   return readScheduleTime("the crontab block", { hour: Number(hour), minute: Number(minute) })
 }
 
-/**
- * Reports the time the crontab block is installed for.
- *
- * @param deps The services and process-wide values.
- * @returns The installed time, or none when no block is present.
- */
 const statusCron = (deps: Deps): Effect.Effect<Option.Option<ScheduleTime>, ScheduleFailure> =>
   Effect.gen(function* () {
-    const lines = splitLines(yield* readCrontab(deps))
-    const located = yield* locateBlock(lines)
-    return yield* Option.match(located, {
-      onNone: (): Effect.Effect<Option.Option<ScheduleTime>, ScheduleFailure> =>
-        Effect.succeed(Option.none()),
-      onSome: (range): Effect.Effect<Option.Option<ScheduleTime>, ScheduleFailure> =>
-        parseCronTime(lines.slice(range.begin + 1, range.end)).pipe(Effect.map(Option.some))
-    })
+    const block = yield* locateBlock(yield* readCrontab(deps))
+    return Option.isNone(block) ? Option.none() : Option.some(yield* parseCronTime(block.value))
   })
+
+/** One platform's implementation of the three schedule operations. */
+interface Backend {
+  readonly install: typeof installLaunchd
+  readonly uninstall: typeof uninstallLaunchd
+  readonly status: typeof statusLaunchd
+}
 
 /**
  * The per-platform implementations. Keying the table by `platform` is what makes
  * the selection exhaustive: adding a supported platform to the domain fails to
  * compile until a backend exists for it.
  */
-const backends: Record<Platform, {
-  readonly install: typeof installLaunchd
-  readonly uninstall: typeof uninstallLaunchd
-  readonly status: typeof statusLaunchd
-}> = {
+const backends: Record<Platform, Backend> = {
   darwin: { install: installLaunchd, uninstall: uninstallLaunchd, status: statusLaunchd },
   linux: { install: installCron, uninstall: uninstallCron, status: statusCron }
 }
 
-/**
- * Reports which backend this platform uses. An unsupported platform is a failure
- * rather than a no-op, because a silently absent schedule reads downstream as an
- * installed one.
- *
- * @returns The platform, or a ScheduleFailure naming it.
- */
-const requirePlatform = (): Effect.Effect<Platform, ScheduleFailure> =>
-  Option.match(decodePlatform(process.platform), {
-    onNone: (): Effect.Effect<Platform, ScheduleFailure> =>
-      Effect.fail(new ScheduleFailure({ reason: `scrbddy does not schedule on ${process.platform}` })),
-    onSome: (platform): Effect.Effect<Platform, ScheduleFailure> => Effect.succeed(platform)
-  })
-
-/**
- * Refuses to touch a schedule when the home directory is unknown, since every
- * path the entry names derives from it.
- *
- * @param deps The services and process-wide values.
- * @returns Nothing, or a ScheduleFailure.
- */
-const requireHome = (deps: Deps) =>
+// The home directory has to be known, since every path a schedule entry names derives
+// from it. An unsupported platform is a failure rather than a no-op, because a silently
+// absent schedule reads downstream as an installed one.
+const withBackend = <A, E>(
+  deps: Deps,
+  use: (backend: Backend) => Effect.Effect<A, E>
+): Effect.Effect<A, E | ScheduleFailure> =>
   Effect.gen(function* () {
     if (deps.home.length === 0) {
-      yield* Effect.fail(
-        new ScheduleFailure({ reason: "HOME is not set, so the schedule's paths cannot be resolved" })
-      )
+      return yield* new ScheduleFailure({ reason: "HOME is not set, so the schedule's paths cannot be resolved" })
     }
+    const name = decodePlatform(process.platform)
+    if (Option.isNone(name)) {
+      return yield* new ScheduleFailure({ reason: `scrbddy does not schedule on ${process.platform}` })
+    }
+    return yield* use(backends[name.value])
   })
 
-/**
- * Installs the schedule through this platform's backend.
- *
- * @param deps The services and process-wide values.
- * @param at When the scan should run each day.
- * @returns Nothing, or the first failure encountered.
- */
 const install = (deps: Deps, at: RequestedTime) =>
-  Effect.gen(function* () {
-    yield* requireHome(deps)
-    const platform = yield* requirePlatform()
-    const time = yield* readScheduleTime("the requested time", at)
-    const resolved = yield* resolveAll(deps)
-    yield* backends[platform].install(deps, time, resolved)
-  })
+  withBackend(deps, (backend) =>
+    Effect.gen(function* () {
+      const time = yield* readScheduleTime("the requested time", at)
+      const resolved = yield* resolveAll(deps)
+      yield* backend.install(deps, time, resolved)
+    }))
 
-/**
- * Removes the schedule through this platform's backend.
- *
- * @param deps The services and process-wide values.
- * @returns Nothing, or a ScheduleFailure.
- */
-const uninstall = (deps: Deps) =>
-  Effect.gen(function* () {
-    yield* requireHome(deps)
-    const platform = yield* requirePlatform()
-    yield* backends[platform].uninstall(deps)
-  })
+const uninstall = (deps: Deps) => withBackend(deps, (backend) => backend.uninstall(deps))
 
-/**
- * Reads the installed schedule through this platform's backend.
- *
- * @param deps The services and process-wide values.
- * @returns The installed time, or none when nothing is installed.
- */
-const status = (deps: Deps) =>
-  Effect.gen(function* () {
-    yield* requireHome(deps)
-    const platform = yield* requirePlatform()
-    return yield* backends[platform].status(deps)
-  })
+const status = (deps: Deps) => withBackend(deps, (backend) => backend.status(deps))
 
 /**
  * The home directory every schedule path derives from. An unset HOME yields an

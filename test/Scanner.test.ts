@@ -9,12 +9,10 @@ import type { Command as PlatformCommand } from "@effect/platform/Command"
 import type { PlatformError } from "@effect/platform/Error"
 import { NodeContext } from "@effect/platform-node"
 import { describe, expect, it } from "@effect/vitest"
-import { ConfigProvider, Effect, FastCheck as fc, Inspectable, Layer, Ref, Sink, Stream } from "effect"
+import { Effect, FastCheck as fc, Inspectable, Layer, Ref, Sink, Stream } from "effect"
 import { ALLOWED_RULES, Scanner, scannerLive } from "../src/Scanner.js"
 import { ScanFailure } from "../src/domain/errors.js"
-
-/** The environment variable the scanner resolves its report directory against. */
-const homeVariable = "HOME"
+import { temporaryDirectory, withHome } from "./support/harness.js"
 
 /** Prefix of the throwaway home each test runs against. */
 const tempPrefix = "scrbddy-scanner-"
@@ -316,15 +314,17 @@ const withScanner = <A, E>(
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
     const path = yield* Path.Path
-    const home = yield* fs.makeTempDirectoryScoped({ prefix: tempPrefix })
+    const home = yield* temporaryDirectory(tempPrefix)
     const target = path.join(home, corpusDirectory)
     yield* fs.makeDirectory(target, { recursive: true })
     yield* fs.writeFileString(path.join(target, corpusFile), corpusBody)
     const reportPaths = yield* Ref.make<readonly string[]>([])
     const reportRoot = path.join(home, stateDirectory, stateTempDirectory)
-    return yield* body({ home, target, reportRoot, reportPaths }).pipe(
-      Effect.provide(scannerLive.pipe(Layer.provide(stubGitleaks(script, reportPaths)))),
-      Effect.withConfigProvider(ConfigProvider.fromMap(new Map([[homeVariable, home]])))
+    return yield* withHome(
+      home,
+      body({ home, target, reportRoot, reportPaths }).pipe(
+        Effect.provide(scannerLive.pipe(Layer.provide(stubGitleaks(script, reportPaths))))
+      )
     )
   }).pipe(Effect.provide(NodeContext.layer))
 

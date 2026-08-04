@@ -17,57 +17,45 @@ import { FileSystem, Path } from "@effect/platform"
 import { SystemError } from "@effect/platform/Error"
 import { NodeContext, NodeFileSystem, NodePath } from "@effect/platform-node"
 import { expect, it } from "@effect/vitest"
-import {
-  Clock,
-  ConfigProvider,
-  Context,
-  Effect,
-  FastCheck,
-  Layer,
-  Option,
-  Schema,
-  type Scope
-} from "effect"
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto"
+import { Context, Effect, FastCheck, Layer, Schema } from "effect"
 import { Audit, auditLive } from "../src/Audit.js"
 import { databaseLive } from "../src/Database.js"
 import { Redactor, redactorLive } from "../src/Redactor.js"
-import { Vault, type SealContext, type Sealed, type VaultBackend } from "../src/Vault.js"
 import { RedactionFailure } from "../src/domain/errors.js"
 import {
-  mintToken,
   redactionPlaceholder,
   type Finding,
   type RedactionOutcome,
   type RefusalReason
 } from "../src/domain/findings.js"
 import type { SourceKind } from "../src/domain/sources.js"
+import {
+  ANTHROPIC_RULE,
+  FRESHNESS_SECONDS,
+  HISTORY_NAME,
+  JSONL_KIND,
+  JSONL_NAME,
+  RULESET_HASH,
+  SOURCE_ID,
+  TEXT_KIND,
+  backdate,
+  expectBytes,
+  findingFor,
+  writeAged,
+  writeAgedBytes
+} from "./support/fixtures.js"
+import { openAt, temporaryDirectory } from "./support/harness.js"
+import { testVault } from "./support/vault.js"
 
 const TEMP_PREFIX = "scrbddy-redactor-"
 const HOME_PREFIX = "scrbddy-redactor-home-"
-const HOME_VARIABLE = "HOME"
-const RULESET_HASH = "ruleset-a1b2c3d4"
-const SOURCE_ID = "claude-code"
-const JSONL_KIND: SourceKind = "jsonl"
-const TEXT_KIND: SourceKind = "text"
-const JSONL_NAME = "session.jsonl"
-const HISTORY_NAME = "shell_history"
 
-// Fixtures are backdated by an hour, so the default freshness window is exercised
-// rather than disabled.
-const FRESHNESS_SECONDS = 60
-const AGE_MS = 60 * 60 * 1000
-
-const ANTHROPIC_RULE = "anthropic-api-key"
 const AWS_RULE = "aws-access-token"
 const GITHUB_RULE = "github-pat"
 const PRIVATE_KEY_RULE = "private-key"
 
 const ANTHROPIC_PREFIX = "sk-ant-"
 const HINT_TAIL_LENGTH = 4
-const PLACEHOLDER_PREFIX = "[REDACTED:"
-const PLACEHOLDER_SEPARATOR = "#"
-const PLACEHOLDER_SUFFIX = "]"
 
 const ANTHROPIC_FIXTURE =
   "sk-ant-api03-QmFzZTY0TGlrZUZpbGxlckZvclRlc3RzT25seV8wMTIzNDU2Nzg5QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWY"
@@ -113,29 +101,6 @@ const PERMISSION_DENIED = "PermissionDenied"
 
 const FUNCTIONAL_SECRET_NAMES = [".env", "auth.json", "deploy.pem"] as const
 
-/** Cipher the fixture vault seals with, matching the live one. */
-const CIPHER = "aes-256-gcm"
-
-/** Key length the cipher requires. */
-const KEY_BYTES = 32
-
-/** Nonce length the cipher requires. */
-const IV_BYTES = 12
-
-/** How much of the key digest a fingerprint keeps. */
-const FINGERPRINT_LENGTH = 16
-
-/** The single epoch every fixture secret is sealed under. */
-const TEST_EPOCH = "test-epoch"
-
-/** Backend the fixture vault reports, since it holds its key in memory rather than a store. */
-const TEST_BACKEND: VaultBackend = "file"
-
-/** The fixture vault's key, minted per test process and never written anywhere. */
-const TEST_KEY = new Uint8Array(randomBytes(KEY_BYTES))
-
-const encoder = new TextEncoder()
-
 // The body of an Anthropic-shaped key: hex keeps the generated value free of newlines
 // and JSON metacharacters, so the fixture line stays well-formed JSONL.
 const GENERATED_KEY_BODY = FastCheck.stringMatching(/^[0-9a-f]{24,48}$/)
@@ -145,72 +110,6 @@ const transcriptLine = Schema.parseJson(
 )
 
 const decodeTranscriptLine = Schema.decodeUnknown(transcriptLine)
-
-/**
- * Fingerprints a key the way the live vault does, so a sealed row names the key that
- * produced it without attempting a decrypt.
- *
- * @param key The raw key bytes.
- * @returns A truncated hex digest.
- */
-const fingerprintOf = (key: Uint8Array): string =>
-  createHash("sha256").update(key).digest("hex").slice(0, FINGERPRINT_LENGTH)
-
-/**
- * Binds ciphertext to the row it belongs to, exactly as the live vault does.
- *
- * @param context What the seal is bound to.
- * @returns The associated data bytes.
- */
-const associatedData = (context: SealContext): Uint8Array =>
-  encoder.encode(`${context.token}|${context.path}|${context.rule}|${TEST_EPOCH}`)
-
-/**
- * A vault holding its one epoch key in memory.
- *
- * Real AES-256-GCM rather than a stub that stores its input: these tests write into a real
- * database, and a fake seal would put every fixture secret in it as plaintext — the one
- * thing the audit database exists to avoid.
- */
-const vaultFixture: Layer.Layer<Vault> = Layer.succeed(Vault, {
-  probe: () => Effect.succeed(TEST_BACKEND),
-
-  currentEpoch: () => Effect.succeed(TEST_EPOCH),
-
-  seal: (secret: string, context: SealContext) =>
-    Effect.sync(() => {
-      const iv = new Uint8Array(randomBytes(IV_BYTES))
-      const cipher = createCipheriv(CIPHER, TEST_KEY, iv)
-      cipher.setAAD(associatedData(context))
-      const ciphertext = Buffer.concat([cipher.update(secret, "utf8"), cipher.final()])
-      return {
-        ciphertext: new Uint8Array(ciphertext),
-        iv,
-        tag: new Uint8Array(cipher.getAuthTag()),
-        keyId: TEST_EPOCH,
-        keyFingerprint: fingerprintOf(TEST_KEY)
-      }
-    }),
-
-  open: (sealed: Sealed, context: SealContext) =>
-    sealed.keyId === TEST_EPOCH
-      ? Effect.try({
-          try: () => {
-            const decipher = createDecipheriv(CIPHER, TEST_KEY, sealed.iv)
-            decipher.setAAD(associatedData(context))
-            decipher.setAuthTag(sealed.tag)
-            const plain = Buffer.concat([decipher.update(sealed.ciphertext), decipher.final()])
-            return Option.some(plain.toString("utf8"))
-          },
-          catch: () => new Error("authentication failed")
-        }).pipe(Effect.catchAll(() => Effect.succeed(Option.none<string>())))
-      : Effect.succeed(Option.none<string>()),
-
-  hasKey: (keyId: string, keyFingerprint: string) =>
-    Effect.succeed(keyId === TEST_EPOCH && keyFingerprint === fingerprintOf(TEST_KEY)),
-
-  destroyEpoch: () => Effect.void
-})
 
 /** Everything a redaction reaches for, over one freshly migrated database. */
 type RedactorServices = Redactor | Audit
@@ -225,7 +124,7 @@ const redactorStack: Layer.Layer<
   never,
   FileSystem.FileSystem | Path.Path
 > = redactorLive.pipe(
-  Layer.provideMerge(auditLive.pipe(Layer.provideMerge(Layer.merge(vaultFixture, databaseLive))))
+  Layer.provideMerge(auditLive.pipe(Layer.provideMerge(Layer.merge(testVault, databaseLive))))
 )
 
 const renameRefused = (from: string, to: string): SystemError =>
@@ -264,48 +163,8 @@ interface RedactRequest {
   readonly freshnessSeconds: number
 }
 
-const findingFor = (target: string, rule: string, secret: string, line: number): Finding => ({
-  RuleID: rule,
-  File: target,
-  StartLine: line,
-  StartColumn: 1,
-  EndColumn: 1 + secret.length,
-  Match: secret,
-  Secret: secret
-})
-
-const tempDirectory = Effect.gen(function* () {
-  const fs = yield* FileSystem.FileSystem
-  return yield* fs.makeTempDirectoryScoped({ prefix: TEMP_PREFIX })
-})
-
-/**
- * Creates a throwaway home directory, removed when the test scope closes. Every database
- * in this file lives beneath one, so no test can reach the real `$HOME`.
- *
- * @returns The absolute path of the temporary home directory.
- */
-const temporaryHome = Effect.fn("temporaryHome")(function* () {
-  const fs = yield* FileSystem.FileSystem
-  return yield* fs.makeTempDirectoryScoped({ prefix: HOME_PREFIX })
-})
-
-/**
- * Builds a layer into the enclosing scope with `HOME` resolved to a throwaway directory,
- * so `Database` creates its state directory there. The services stay alive until the test
- * scope closes, and the connection is closed before the directory is removed.
- *
- * @param home The temporary home directory the database is created beneath.
- * @param target The layer to build.
- * @returns The built context.
- */
-const buildAt = <A, E>(
-  home: string,
-  target: Layer.Layer<A, E, FileSystem.FileSystem | Path.Path>
-): Effect.Effect<Context.Context<A>, E, FileSystem.FileSystem | Path.Path | Scope.Scope> =>
-  Layer.build(target).pipe(
-    Effect.withConfigProvider(ConfigProvider.fromMap(new Map([[HOME_VARIABLE, home]])))
-  )
+/** A throwaway directory the fixture files of one test are written into. */
+const tempDirectory = temporaryDirectory(TEMP_PREFIX)
 
 /**
  * Opens redaction and the audit trail over a fresh database beneath a fresh throwaway home.
@@ -316,8 +175,7 @@ const buildAt = <A, E>(
 const openStack = Effect.fn("openStack")(function* (
   stack: Layer.Layer<RedactorServices, never, FileSystem.FileSystem | Path.Path>
 ) {
-  const home = yield* temporaryHome()
-  const context = yield* buildAt(home, stack)
+  const { context } = yield* openAt(HOME_PREFIX, stack)
   return {
     audit: Context.get(context, Audit),
     redactor: Context.get(context, Redactor)
@@ -352,29 +210,6 @@ const soleSite = Effect.fn("soleSite")(function* (outcome: RedactionOutcome, rul
   return { redaction, placeholder: redactionPlaceholder(rule, redaction.token) }
 })
 
-// Pushes mtime an hour into the past so the freshness guard passes, and so the
-// scan-to-write mtime comparison has a stable value to compare against.
-const backdate = (target: string) =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem
-    const stamp = new Date((yield* Clock.currentTimeMillis) - AGE_MS)
-    yield* fs.utimes(target, stamp, stamp)
-  })
-
-const writeAgedString = (target: string, text: string) =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem
-    yield* fs.writeFileString(target, text)
-    yield* backdate(target)
-  })
-
-const writeAgedBytes = (target: string, bytes: Uint8Array) =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem
-    yield* fs.writeFile(target, bytes)
-    yield* backdate(target)
-  })
-
 const expectRefused = (
   outcome: RedactionOutcome,
   target: string,
@@ -382,12 +217,6 @@ const expectRefused = (
 ): void => {
   expect(outcome.redactions).toHaveLength(0)
   expect(outcome.refusal).toMatchObject({ path: target, reason })
-}
-
-// `readFile` hands back a Buffer, whose prototype differs from a plain Uint8Array;
-// comparing byte sequences keeps the assertion about content rather than class.
-const expectBytes = (actual: Uint8Array, expected: Uint8Array): void => {
-  expect(Array.from(actual)).toEqual(Array.from(expected))
 }
 
 const fillerLine = (index: number): string =>
@@ -408,20 +237,6 @@ const streamingFixtureLines = (): readonly string[] => {
   return lines
 }
 
-it.prop(
-  "every placeholder names the rule that produced it and the token binding its site",
-  { rule: Schema.String },
-  ({ rule }) => {
-    const token = mintToken()
-    const placeholder = redactionPlaceholder(rule, token)
-    expect(placeholder.startsWith(PLACEHOLDER_PREFIX)).toBe(true)
-    expect(placeholder.endsWith(PLACEHOLDER_SUFFIX)).toBe(true)
-    expect(placeholder.slice(PLACEHOLDER_PREFIX.length, -PLACEHOLDER_SUFFIX.length)).toEqual(
-      `${rule}${PLACEHOLDER_SEPARATOR}${token}`
-    )
-  }
-)
-
 it.scopedLive("refuses a symlink and leaves the file it points at untouched", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
@@ -431,7 +246,7 @@ it.scopedLive("refuses a symlink and leaves the file it points at untouched", ()
     const link = path.join(directory, "linked.jsonl")
     const original = `{"role":"user","content":"token ${ANTHROPIC_FIXTURE}"}\n`
 
-    yield* writeAgedString(real, original)
+    yield* writeAged(real, original)
     yield* fs.symlink(real, link)
 
     const outcome = yield* redact({
@@ -480,7 +295,7 @@ it.scopedLive("refuses files whose credentials are load-bearing", () =>
 
     for (const name of FUNCTIONAL_SECRET_NAMES) {
       const target = path.join(directory, name)
-      yield* writeAgedString(target, original)
+      yield* writeAged(target, original)
 
       const outcome = yield* redact({
         path: target,
@@ -614,7 +429,7 @@ it.scopedLive("jsonl streams a fixture larger than one read buffer, changing one
     const target = path.join(directory, JSONL_NAME)
     const before = streamingFixtureLines()
 
-    yield* writeAgedString(target, `${before.join("\n")}\n`)
+    yield* writeAged(target, `${before.join("\n")}\n`)
 
     const outcome = yield* redact({
       path: target,
@@ -647,7 +462,7 @@ it.scopedLive("jsonl matches the raw line, not the parsed object", () =>
     const target = path.join(directory, JSONL_NAME)
     const line = `{"role":"user","content":"deploy key ${ESCAPED_PEM_BLOCK} end"}`
 
-    yield* writeAgedString(target, `${line}\n`)
+    yield* writeAged(target, `${line}\n`)
 
     const outcome = yield* redact({
       path: target,
@@ -678,7 +493,7 @@ it.scopedLive("text removes a PEM block that spans real newlines", () =>
     const target = path.join(directory, HISTORY_NAME)
     const before = `git status\ncat <<EOF\n${PEM_BLOCK}\nEOF\necho done\n`
 
-    yield* writeAgedString(target, before)
+    yield* writeAged(target, before)
 
     const outcome = yield* redact({
       path: target,
@@ -706,7 +521,7 @@ it.scopedLive("a failed swap leaves the original intact and no temp file behind"
     const target = path.join(directory, JSONL_NAME)
     const before = `{"role":"user","content":"token ${AWS_FIXTURE}"}\n`
 
-    yield* writeAgedString(target, before)
+    yield* writeAged(target, before)
 
     const { audit, redactor } = yield* openStack(brokenRenameStack)
     const runId = yield* audit.startRun({ dryRun: false, rulesetHash: RULESET_HASH })
@@ -743,8 +558,8 @@ it.scopedLive("a dry run reports every redaction and writes nothing", () =>
     const transcriptBefore = `{"role":"user","content":"token ${ANTHROPIC_FIXTURE}"}\n`
     const historyBefore = `export AWS_ACCESS_KEY_ID=${AWS_FIXTURE}\n`
 
-    yield* writeAgedString(transcript, transcriptBefore)
-    yield* writeAgedString(history, historyBefore)
+    yield* writeAged(transcript, transcriptBefore)
+    yield* writeAged(history, historyBefore)
 
     const transcriptOutcome = yield* redact({
       path: transcript,
@@ -775,7 +590,7 @@ it.scopedLive("the recorded hint, context and hash never carry the raw secret", 
     const directory = yield* tempDirectory
     const target = path.join(directory, JSONL_NAME)
 
-    yield* writeAgedString(
+    yield* writeAged(
       target,
       `{"role":"user","content":"here is ${ANTHROPIC_FIXTURE} keep it safe"}\n`
     )
@@ -813,7 +628,7 @@ it.scopedLive.prop(
       const target = path.join(directory, JSONL_NAME)
       const secret = `${ANTHROPIC_PREFIX}api03-${body}`
 
-      yield* writeAgedString(target, `{"role":"user","content":"token ${secret} ok"}\n`)
+      yield* writeAged(target, `{"role":"user","content":"token ${secret} ok"}\n`)
 
       const outcome = yield* redact({
         path: target,

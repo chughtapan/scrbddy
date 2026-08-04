@@ -7,13 +7,11 @@ import { FileSystem, Path } from "@effect/platform"
 import type { PlatformError } from "@effect/platform/Error"
 import { NodeContext } from "@effect/platform-node"
 import { describe, expect, it } from "@effect/vitest"
-import { ConfigProvider, Effect, FastCheck as fc } from "effect"
+import { Effect, FastCheck as fc } from "effect"
 import type * as Scope from "effect/Scope"
 import { SourceRegistry, sourceRegistryLive, sources } from "../src/Sources.js"
 import type { Platform, Source } from "../src/domain/sources.js"
-
-/** The environment variable the registry expands its tilde patterns against. */
-const homeVariable = "HOME"
+import { temporaryDirectory, withHome } from "./support/harness.js"
 
 /** Prefix of the throwaway home each test runs against. */
 const tempPrefix = "scrbddy-sources-"
@@ -125,11 +123,8 @@ const withRegistry = <A, E>(
   ) => Effect.Effect<A, E, SourceRegistry | FileSystem.FileSystem | Path.Path | Scope.Scope>
 ) =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem
-    const home = yield* fs.makeTempDirectoryScoped({ prefix: tempPrefix })
-    return yield* Effect.provide(body(home), sourceRegistryLive).pipe(
-      Effect.withConfigProvider(ConfigProvider.fromMap(new Map([[homeVariable, home]])))
-    )
+    const home = yield* temporaryDirectory(tempPrefix)
+    return yield* withHome(home, Effect.provide(body(home), sourceRegistryLive))
   }).pipe(Effect.provide(NodeContext.layer))
 
 /**

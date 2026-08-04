@@ -12,21 +12,26 @@
  * working credential.
  */
 
-import { FileSystem, Path, type CommandExecutor } from "@effect/platform"
+import { FileSystem, Path } from "@effect/platform"
 import { NodeContext } from "@effect/platform-node"
 import { describe, expect, layer } from "@effect/vitest"
-import { ConfigProvider, Context, Effect, FastCheck, Layer, Option, type Scope } from "effect"
+import { Context, Effect, FastCheck, Option } from "effect"
 import { Vault, vaultLive, type SealContext, type Sealed, type VaultBackend } from "../src/Vault.js"
 import { mintToken } from "../src/domain/findings.js"
-
-/** Environment variable the vault resolves its key directory from. */
-const HOME_VARIABLE = "HOME"
+import { ANTHROPIC_RULE } from "./support/fixtures.js"
+import { buildAt, homeEnv, openAt, temporaryDirectory } from "./support/harness.js"
 
 /** Environment variable the vault reads its backend from. */
 const BACKEND_VARIABLE = "SCRBDDY_VAULT_BACKEND"
 
 /** The only backend these tests run against. */
 const FILE_BACKEND: VaultBackend = "file"
+
+/**
+ * Pins the backend to the key file, so no test reaches the login keychain. Every build
+ * in this file carries it alongside the throwaway home.
+ */
+const BACKEND_ENV: ReadonlyMap<string, string> = new Map([[BACKEND_VARIABLE, FILE_BACKEND]])
 
 /** Prefix for the throwaway home directory each test keeps its key beneath. */
 const HOME_PREFIX = "scrbddy-vault-"
@@ -45,9 +50,6 @@ const KEY_FILE_MODE = 0o600
 
 /** Mode the key directory must carry. */
 const KEY_DIRECTORY_MODE = 0o700
-
-/** Rule the fixture secret was found by. */
-const ANTHROPIC_RULE = "anthropic-api-key"
 
 /** A second allowed rule, so a rule mismatch has something to be mismatched against. */
 const OPENAI_RULE = "openai-api-key"
@@ -116,51 +118,12 @@ const MAX_SITES = 64
 const PROPERTY_RUNS = 20
 
 /**
- * Creates a throwaway home directory, removed when the test scope closes. Every key in
- * this file lives beneath one, so no test can reach the real `$HOME`.
- *
- * @returns The absolute path of the temporary home directory.
- */
-const temporaryHome = Effect.fn("temporaryHome")(function* () {
-  const fs = yield* FileSystem.FileSystem
-  return yield* fs.makeTempDirectoryScoped({ prefix: HOME_PREFIX })
-})
-
-/**
- * Builds a layer into the enclosing scope with `HOME` resolved to a throwaway directory
- * and the backend pinned to the key file, so no test reaches the login keychain.
- *
- * @param home The temporary home directory the key is written beneath.
- * @param target The layer to build.
- * @returns The built context.
- */
-const buildAt = <A, E>(
-  home: string,
-  target: Layer.Layer<A, E, CommandExecutor.CommandExecutor | FileSystem.FileSystem | Path.Path>
-): Effect.Effect<
-  Context.Context<A>,
-  E,
-  CommandExecutor.CommandExecutor | FileSystem.FileSystem | Path.Path | Scope.Scope
-> =>
-  Layer.build(target).pipe(
-    Effect.withConfigProvider(
-      ConfigProvider.fromMap(
-        new Map([
-          [HOME_VARIABLE, home],
-          [BACKEND_VARIABLE, FILE_BACKEND]
-        ])
-      )
-    )
-  )
-
-/**
- * Opens a vault over a fresh throwaway home.
+ * Opens a vault over a fresh throwaway home, with the backend pinned to the key file.
  *
  * @returns The home directory and the vault rooted in it.
  */
 const openVault = Effect.fn("openVault")(function* () {
-  const home = yield* temporaryHome()
-  const context = yield* buildAt(home, vaultLive)
+  const { context, home } = yield* openAt(HOME_PREFIX, vaultLive, BACKEND_ENV)
   return { home, vault: Context.get(context, Vault) }
 })
 
@@ -247,11 +210,11 @@ layer(NodeContext.layer)("Vault", (it) => {
   describe("opening", () => {
     it.scoped("opens under a vault rebuilt over the same home", () =>
       Effect.gen(function* () {
-        const home = yield* temporaryHome()
-        const first = yield* buildAt(home, vaultLive)
+        const home = yield* temporaryDirectory(HOME_PREFIX)
+        const first = yield* buildAt(homeEnv(home, BACKEND_ENV), vaultLive)
         const sealed = yield* Context.get(first, Vault).seal(SECRET, SEAL_CONTEXT)
 
-        const second = yield* buildAt(home, vaultLive)
+        const second = yield* buildAt(homeEnv(home, BACKEND_ENV), vaultLive)
         const opened = yield* Context.get(second, Vault).open(sealed, SEAL_CONTEXT)
         expect(Option.toArray(opened)).toEqual([SECRET])
       })

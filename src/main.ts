@@ -7,7 +7,7 @@
 import * as Cli from "@effect/cli"
 import { FileSystem, Path } from "@effect/platform"
 import type { PlatformError } from "@effect/platform/Error"
-import { NodeContext, NodeRuntime } from "@effect/platform-node"
+import { NodeContext } from "@effect/platform-node"
 import { SqlClient } from "@effect/sql"
 import { Cause, Clock, Config, Console, type Context, Effect, Layer, Option, Schema } from "effect"
 import type { ParseError } from "effect/ParseResult"
@@ -1676,7 +1676,7 @@ const root = Cli.Command.make("scrbddy").pipe(
 )
 
 /** Parses argv and dispatches to a subcommand. */
-const cli = Cli.Command.run(root, { name: "scrbddy", version: VERSION })
+export const cli = Cli.Command.run(root, { name: "scrbddy", version: VERSION })
 
 /**
  * Composed application layer. `provideMerge` rather than `mergeAll`: merging
@@ -1688,7 +1688,7 @@ const cli = Cli.Command.run(root, { name: "scrbddy", version: VERSION })
  * restore that both seal and open through it, and above the platform layer it takes its
  * command executor and filesystem from.
  */
-const appLayer = scheduleLive.pipe(
+export const appLayer = scheduleLive.pipe(
   Layer.provideMerge(restoreLive),
   Layer.provideMerge(redactorLive),
   Layer.provideMerge(scannerLive),
@@ -1700,4 +1700,3 @@ const appLayer = scheduleLive.pipe(
   Layer.provideMerge(NodeContext.layer)
 )
 
-cli(process.argv).pipe(Effect.provide(appLayer), NodeRuntime.runMain)

@@ -106,20 +106,27 @@ const accountFor = (keyId: string): string => `vault-key-${keyId}`
  * a decrypt. Distinguishes "expired, epoch destroyed" from "key missing" in `rollback
  * --list`.
  *
+ * Exported so a test's in-memory key store produces the same digest this one does,
+ * rather than transcribing the recipe and drifting from it.
+ *
  * @param key The raw key bytes.
  * @returns A truncated hex digest.
  */
-const fingerprint = (key: Uint8Array): string =>
+export const fingerprint = (key: Uint8Array): string =>
   createHash("sha256").update(key).digest("hex").slice(0, FINGERPRINT_LENGTH)
 
 /**
  * Binds ciphertext to the row it belongs to, so a mismatched pairing fails to open.
  *
+ * Exported so a test's in-memory key store binds through this function rather than a
+ * copy of it. A copy stays self-consistent when the format here changes, and the drift
+ * is invisible until a real seal cannot be opened.
+ *
  * @param context What the seal is bound to.
  * @param keyId The epoch identifier.
  * @returns The associated data bytes.
  */
-const associatedData = (context: SealContext, keyId: string): Uint8Array =>
+export const associatedData = (context: SealContext, keyId: string): Uint8Array =>
   new TextEncoder().encode(`${context.token}|${context.path}|${context.rule}|${keyId}`)
 
 /**

@@ -4,32 +4,25 @@
  * holds, and how the cache is cleared.
  */
 
-import { FileSystem, type Path } from "@effect/platform"
+import type { FileSystem, Path } from "@effect/platform"
 import { NodeContext } from "@effect/platform-node"
 import { SqlClient } from "@effect/sql"
 import { describe, expect, layer } from "@effect/vitest"
-import { ConfigProvider, Context, Effect, Layer, Schema, type Scope } from "effect"
+import { Context, Effect, Layer, Schema } from "effect"
 import { databaseLive } from "../src/Database.js"
 import { ScanState, scanStateLive } from "../src/ScanState.js"
 import type { FileState } from "../src/domain/state.js"
-
-/** Environment variable the database module resolves its state directory from. */
-const HOME_VARIABLE = "HOME"
+import { FIXTURE_ROOT, RULESET_HASH, SOURCE_ID } from "./support/fixtures.js"
+import { openAt } from "./support/harness.js"
 
 /** Prefix for the throwaway home directory each test builds its database beneath. */
 const HOME_PREFIX = "scrbddy-scanstate-"
-
-/** Root the fixture paths sit under. Never touched on disk; stored only as text. */
-const FIXTURE_ROOT = "/home/example/.claude/projects/scrbddy"
 
 /** The file every test in this file asks about. */
 const TRANSCRIPT_PATH = `${FIXTURE_ROOT}/session-a.jsonl`
 
 /** A second file, so a per-path query has something to exclude. */
 const OTHER_PATH = `${FIXTURE_ROOT}/session-b.jsonl`
-
-/** Source the fixture file is attributed to. */
-const SOURCE_ID = "claude-code"
 
 /** A different source, so an upsert has a visible column to overwrite. */
 const OTHER_SOURCE_ID = "codex"
@@ -45,9 +38,6 @@ const RECORDED_SIZE = 4096
 
 /** A larger size at the same modification time, which must still count as stale. */
 const LARGER_SIZE = 8192
-
-/** Hash of the ruleset the file was scanned under. */
-const RULESET_HASH = "ruleset-a1b2c3d4"
 
 /** Hash of a widened ruleset, which invalidates every earlier verdict. */
 const WIDENED_RULESET_HASH = "ruleset-e5f6a7b8"
@@ -121,46 +111,12 @@ const scanStateStack: Layer.Layer<
 > = scanStateLive.pipe(Layer.provideMerge(databaseLive))
 
 /**
- * Creates a throwaway home directory, removed when the test scope closes. Every
- * database in this file lives beneath one, so no test can reach the real `$HOME`.
- *
- * @returns The absolute path of the temporary home directory.
- */
-const temporaryHome = Effect.fn("temporaryHome")(function* () {
-  const fs = yield* FileSystem.FileSystem
-  return yield* fs.makeTempDirectoryScoped({ prefix: HOME_PREFIX })
-})
-
-/**
- * Builds a layer into the enclosing scope with `HOME` resolved to a throwaway
- * directory, so `Database` creates its state directory there. The services stay
- * alive until the test scope closes, and the connection is closed before the
- * directory is removed.
- *
- * @param home The temporary home directory the database is created beneath.
- * @param target The layer to build.
- * @returns The built context.
- */
-const buildAt = <A, E>(
-  home: string,
-  target: Layer.Layer<A, E, FileSystem.FileSystem | Path.Path>
-): Effect.Effect<
-  Context.Context<A>,
-  E,
-  FileSystem.FileSystem | Path.Path | Scope.Scope
-> =>
-  Layer.build(target).pipe(
-    Effect.withConfigProvider(ConfigProvider.fromMap(new Map([[HOME_VARIABLE, home]])))
-  )
-
-/**
  * Opens a scan cache over a fresh database beneath a fresh throwaway home.
  *
  * @returns The scan cache and the client beneath it.
  */
 const openScanState = Effect.fn("openScanState")(function* () {
-  const home = yield* temporaryHome()
-  const context = yield* buildAt(home, scanStateStack)
+  const { context } = yield* openAt(HOME_PREFIX, scanStateStack)
   return {
     state: Context.get(context, ScanState),
     sql: Context.get(context, SqlClient.SqlClient)

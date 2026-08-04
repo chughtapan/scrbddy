@@ -9,8 +9,8 @@
  * plaintext and all of them go back together; zero occurrences means the file was edited
  * or re-redacted since, and that row is reported rather than guessed at.
  *
- * Files are rewritten once per path rather than once per secret, and through the swap
- * `Redactor` exports rather than a second implementation of temp, fsync, and rename.
+ * Files are rewritten once per path rather than once per secret, and through `FileSwap`
+ * rather than a second implementation of temp, fsync, and rename.
  */
 
 import { FileSystem, Path } from "@effect/platform"
@@ -38,7 +38,7 @@ import {
   writeBytes,
   type Deps,
   type Writer
-} from "./Redactor.js"
+} from "./FileSwap.js"
 import { ScanState } from "./ScanState.js"
 import { Vault, type SealContext } from "./Vault.js"
 import { RestoreFailure } from "./domain/errors.js"
