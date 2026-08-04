@@ -62,17 +62,12 @@ export interface RestoreOutcome {
 export class Restore extends Context.Tag("Restore")<
   Restore,
   {
-    readonly restore: (
-      candidates: readonly RollbackCandidate[]
-    ) => Effect.Effect<readonly RestoreOutcome[], RestoreFailure>
+    readonly restore: (input: {
+      readonly candidates: readonly RollbackCandidate[]
+      readonly freshnessSeconds: number
+    }) => Effect.Effect<readonly RestoreOutcome[], RestoreFailure>
   }
 >() {}
-
-/**
- * How recently a file may have been touched and still be rewritten. Matches redaction's
- * default: a live session may still be flushing, and a restore writes over that flush.
- */
-const RESTORE_FRESHNESS_SECONDS = 60
 
 const encoder = new TextEncoder()
 
@@ -389,6 +384,7 @@ const restoreGroup = Effect.fn("Restore.restoreGroup")(function* (
   deps: Deps,
   vault: Context.Tag.Service<Vault>,
   state: Context.Tag.Service<ScanState>,
+  freshnessSeconds: number,
   group: PathGroup
 ) {
   if (yield* isSymlink(deps, group.path)) {
@@ -399,13 +395,18 @@ const restoreGroup = Effect.fn("Restore.restoreGroup")(function* (
   // scrbddy's own redaction also makes a file fresh, and a rollback is most wanted in
   // the minute right after one, so the guard is skipped when the file still matches the
   // state recorded after that write: the only recent writer was scrbddy itself.
-  const untouched = yield* state.matchesRecorded({
+  // An unreadable scan cache costs only the shortcut, so the file falls back to the age
+  // check rather than refusing. A cache is an optimisation; it must not block the one
+  // command that puts a credential back after a false positive.
+  const untouched = yield* state
+    .matchesRecorded({
     path: group.path,
     mtimeMs: Option.getOrElse(info.mtime, () => new Date(0)).getTime(),
-    size: Number(info.size)
-  })
-  if (!untouched && (yield* isFresh(info, RESTORE_FRESHNESS_SECONDS))) {
-    return refuseAll(group.candidates, `modified within ${RESTORE_FRESHNESS_SECONDS}s`)
+      size: Number(info.size)
+    })
+    .pipe(Effect.catchTag("SqlError", () => Effect.succeed(false)))
+  if (!untouched && (yield* isFresh(info, freshnessSeconds))) {
+    return refuseAll(group.candidates, `modified within ${freshnessSeconds}s`)
   }
   const placeholders = group.candidates.map((candidate) =>
     redactionPlaceholder(candidate.rule, candidate.token)
@@ -474,6 +475,7 @@ const restoreGroup = Effect.fn("Restore.restoreGroup")(function* (
  * @param deps The platform filesystem and path services.
  * @param vault The key store.
  * @param state The scan cache, used to tell scrbddy's own write from a live one.
+ * @param freshnessSeconds How recently a file may have been touched and still be rewritten.
  * @param group The file and the redactions recorded against it.
  * @returns One outcome per candidate in the group.
  */
@@ -481,18 +483,15 @@ const guardedGroup = (
   deps: Deps,
   vault: Context.Tag.Service<Vault>,
   state: Context.Tag.Service<ScanState>,
+  freshnessSeconds: number,
   group: PathGroup
 ): Effect.Effect<readonly RestoreOutcome[], RestoreFailure> =>
-  restoreGroup(deps, vault, state, group).pipe(
+  restoreGroup(deps, vault, state, freshnessSeconds, group).pipe(
     Effect.catchTags({
       BadArgument: (error) =>
         Effect.succeed(refuseAll(group.candidates, `bad argument: ${error.message}`)),
       SystemError: (error) =>
         Effect.succeed(refuseAll(group.candidates, `${error.reason}: ${error.message}`)),
-      // An unreadable scan cache only costs the freshness shortcut, so the file is
-      // treated as recently touched rather than failing the restore.
-      SqlError: (error) =>
-        Effect.succeed(refuseAll(group.candidates, `scan cache unreadable: ${error.message}`)),
       VaultUnavailable: (error) =>
         Effect.fail(
           new RestoreFailure({ path: group.path, reason: `vault unavailable: ${error.reason}` })
@@ -513,11 +512,12 @@ const runRestore = Effect.fn("Restore.restore")(function* (
   deps: Deps,
   vault: Context.Tag.Service<Vault>,
   state: Context.Tag.Service<ScanState>,
+  freshnessSeconds: number,
   candidates: readonly RollbackCandidate[]
 ) {
   const grouped = yield* Effect.forEach(
     groupByPath(candidates),
-    (group) => guardedGroup(deps, vault, state, group),
+    (group) => guardedGroup(deps, vault, state, freshnessSeconds, group),
     { concurrency: 1 }
   )
   const byId = new Map(grouped.flat().map((outcome) => [outcome.redactionId, outcome]))
@@ -542,8 +542,10 @@ export const restoreLive: Layer.Layer<
     const state = yield* ScanState
     const deps: Deps = { fs, paths }
     return {
-      restore: (candidates: readonly RollbackCandidate[]) =>
-        runRestore(deps, vault, state, candidates)
+      restore: (input: {
+        readonly candidates: readonly RollbackCandidate[]
+        readonly freshnessSeconds: number
+      }) => runRestore(deps, vault, state, input.freshnessSeconds, input.candidates)
     }
   })
 ).pipe(Layer.withSpan("restoreLive"))

@@ -568,7 +568,7 @@ describe("a restore that lands", () => {
 
       expect(candidates).toHaveLength(2)
       yield* backdate(target)
-      const outcomes = yield* stack.restore.restore(candidates)
+      const outcomes = yield* stack.restore.restore({ candidates, freshnessSeconds: FRESHNESS_SECONDS })
 
       expect(outcomes.map((entry) => entry.state)).toEqual([RESTORED, RESTORED])
       expectBytes(yield* fs.readFile(target), encoder.encode(TWIN_FIXTURE))
@@ -601,7 +601,7 @@ describe("a restore that lands", () => {
       expect(redacted.includes(PROD_FIXTURE)).toBe(false)
 
       yield* backdate(target)
-      const outcomes = yield* stack.restore.restore(candidates)
+      const outcomes = yield* stack.restore.restore({ candidates, freshnessSeconds: FRESHNESS_SECONDS })
 
       expect(outcomes.map((entry) => entry.state)).toEqual([RESTORED])
       const restored = yield* fs.readFileString(target)
@@ -637,7 +637,7 @@ describe("a restore that lands", () => {
         expect(redacted.includes(secret)).toBe(false)
 
         yield* backdate(target)
-        const outcomes = yield* stack.restore.restore(candidates)
+        const outcomes = yield* stack.restore.restore({ candidates, freshnessSeconds: FRESHNESS_SECONDS })
 
         expect(outcomes.map((entry) => entry.state)).toEqual([RESTORED])
         expectBytes(yield* fs.readFile(target), encoder.encode(original))
@@ -664,7 +664,7 @@ describe("a file that is no longer what was redacted", () => {
       expect(candidates).toHaveLength(1)
 
       yield* writeAged(target, CLEARED_FIXTURE)
-      const outcomes = yield* stack.restore.restore(candidates)
+      const outcomes = yield* stack.restore.restore({ candidates, freshnessSeconds: FRESHNESS_SECONDS })
 
       const outcome = yield* Effect.fromNullable(outcomes[0])
       expect(outcome.state).toBe(NOT_FOUND)
@@ -695,7 +695,7 @@ describe("a file that is no longer what was redacted", () => {
       yield* fs.symlink(moved, target)
       yield* backdate(moved)
 
-      const outcomes = yield* stack.restore.restore(candidates)
+      const outcomes = yield* stack.restore.restore({ candidates, freshnessSeconds: FRESHNESS_SECONDS })
 
       const outcome = yield* Effect.fromNullable(outcomes[0])
       expect(outcome.state).toBe(REFUSED)
@@ -728,7 +728,7 @@ describe("a file changing under the restore", () => {
       // Deliberately not backdated, and no scan-state row is recorded, so the restore
       // cannot tell scrbddy's own write from a live session still flushing. Refusing is
       // the safe reading of that ambiguity.
-      const outcomes = yield* stack.restore.restore(candidates)
+      const outcomes = yield* stack.restore.restore({ candidates, freshnessSeconds: FRESHNESS_SECONDS })
 
       const outcome = yield* Effect.fromNullable(outcomes[0])
       expect(outcome.state).toBe(REFUSED)
@@ -769,7 +769,7 @@ describe("a file changing under the restore", () => {
 
         // No backdating: a rollback is most wanted in the minute right after the
         // redaction that prompted it, which is exactly when the file is freshest.
-        const outcomes = yield* stack.restore.restore(candidates)
+        const outcomes = yield* stack.restore.restore({ candidates, freshnessSeconds: FRESHNESS_SECONDS })
 
         expect(outcomes.map((outcome) => outcome.state)).toEqual(candidates.map(() => RESTORED))
         expect(yield* fs.readFileString(target)).toEqual(SINGLE_FIXTURE)
@@ -807,7 +807,7 @@ describe("a file changing under the restore", () => {
           )
         )
       )
-      const outcomes = yield* Context.get(perturbed, Restore).restore(candidates)
+      const outcomes = yield* Context.get(perturbed, Restore).restore({ candidates, freshnessSeconds: FRESHNESS_SECONDS })
 
       const outcome = yield* Effect.fromNullable(outcomes[0])
       expect(outcome.state).toBe(REFUSED)

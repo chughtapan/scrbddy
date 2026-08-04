@@ -27,6 +27,7 @@ export interface RollbackCandidate {
   readonly path: string
   readonly rule: string
   readonly line: number
+  readonly hint: string
   readonly ciphertext: Uint8Array
   readonly iv: Uint8Array
   readonly tag: Uint8Array
@@ -81,6 +82,7 @@ const rollbackCandidateRow = Schema.Struct({
   path: Schema.String,
   rule: Schema.String,
   line: Schema.Number,
+  hint: Schema.String,
   ciphertext: Schema.Uint8ArrayFromSelf,
   iv: Schema.Uint8ArrayFromSelf,
   tag: Schema.Uint8ArrayFromSelf,
@@ -157,7 +159,9 @@ export class Audit extends Context.Tag("Audit")<
       r: Redaction,
       dryRun: boolean
     ) => Effect.Effect<number, SqlError.SqlError>
-    readonly promote: (redactionId: number) => Effect.Effect<void, SqlError.SqlError>
+    readonly promote: (
+      redactionIds: readonly number[]
+    ) => Effect.Effect<void, SqlError.SqlError>
     readonly recordRefusal: (
       runId: number,
       refusal: Refusal
@@ -257,8 +261,13 @@ export const auditLive: Layer.Layer<Audit, never, SqlClient.SqlClient> = Layer.e
       return yield* insertedId("redactions")(rows)
     })
 
-    const promote = Effect.fn("Audit.promote")(function* (redactionId: number) {
-      yield* sql`UPDATE redactions SET state = 'applied' WHERE id = ${redactionId}`
+    const promote = Effect.fn("Audit.promote")(function* (redactionIds: readonly number[]) {
+      // One statement, so a file's rows leave `pending` in a single commit rather than
+      // one fsync-bearing transaction per redaction.
+      if (redactionIds.length === 0) {
+        return
+      }
+      yield* sql`UPDATE redactions SET state = 'applied' WHERE ${sql.in("id", redactionIds)}`
     })
 
     const recordRefusal = Effect.fn("Audit.recordRefusal")(function* (
@@ -358,8 +367,9 @@ export const auditLive: Layer.Layer<Audit, never, SqlClient.SqlClient> = Layer.e
       const redactionId = filter.redactionId ?? null
       const rows = yield* sql`
         SELECT r.id AS redactionId, r.token AS token, r.path AS path, r.rule AS rule,
-               r.line AS line, v.ciphertext AS ciphertext, v.iv AS iv, v.tag AS tag,
-               v.key_id AS keyId, v.key_fp AS keyFingerprint, v.expires_at AS expiresAt
+               r.line AS line, r.hint AS hint, v.ciphertext AS ciphertext, v.iv AS iv,
+               v.tag AS tag, v.key_id AS keyId, v.key_fp AS keyFingerprint,
+               v.expires_at AS expiresAt
         FROM redactions r
         JOIN secret_vault v ON v.token = r.token
         WHERE r.dry_run = 0

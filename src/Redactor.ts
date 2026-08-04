@@ -663,8 +663,7 @@ const sealAndRecord = Effect.fn("Redactor.sealAndRecord")(function* (
 
 // Rows go in `pending` and reach `applied` only once the rename has succeeded, so a crash
 // between the two over-reports rather than leaving a rewritten file nobody recorded.
-const promoteAll = (ledger: Ledger, ids: readonly number[]) =>
-  Effect.forEach(ids, (id) => ledger.audit.promote(id), { concurrency: 1, discard: true })
+const promoteAll = (ledger: Ledger, ids: readonly number[]) => ledger.audit.promote(ids)
 
 // The path taken when nothing is swapped: a dry run, and a whole-file unit that turned out
 // to hold no secret. `sealAndRecord` seals nothing in either case. A file with no findings

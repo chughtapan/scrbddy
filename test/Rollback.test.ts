@@ -535,7 +535,7 @@ describe("audit --prune", () => {
           Effect.gen(function* () {
             yield* audit.sealSecret({ token, sealed: OPAQUE_SEALED, expiresAt: FAR_FUTURE })
             const id = yield* audit.recordPending(runId, redactionFor(token), false)
-            yield* audit.promote(id)
+            yield* audit.promote([id])
           }),
         { concurrency: 1, discard: true }
       )
@@ -679,7 +679,7 @@ describe("crash reconciliation", () => {
         expiresAt: FAR_FUTURE
       })
       const appliedId = yield* audit.recordPending(earlier, redactionFor(appliedToken), false)
-      yield* audit.promote(appliedId)
+      yield* audit.promote([appliedId])
 
       const current = yield* audit.startRun({ dryRun: false, rulesetHash: "ruleset-a1b2c3d4" })
       yield* audit.sealSecret({
@@ -742,7 +742,7 @@ describe("rollback", () => {
       expect(candidates).toHaveLength(1)
       expect(candidates.map((candidate) => candidate.token)).toEqual([redaction.token])
 
-      const restored = yield* restore.restore(candidates)
+      const restored = yield* restore.restore({ candidates, freshnessSeconds: FRESHNESS_SECONDS })
       expect(restored.map((entry) => entry.state)).toEqual(["restored"])
       expect(yield* fs.readFileString(target)).toEqual(`${before}\n`)
 

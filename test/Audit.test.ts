@@ -304,7 +304,7 @@ layer(NodeContext.layer)("Audit", (it) => {
         const whilePending = yield* audit.rotationList()
         expect(whilePending).toHaveLength(0)
 
-        yield* audit.promote(redactionId)
+        yield* audit.promote([redactionId])
         const afterPromotion = yield* audit.rotationList()
         expect(afterPromotion.map((entry) => entry.secretHash)).toContain(ANTHROPIC_HASH)
         const hints = new Map(afterPromotion.map((entry) => [entry.secretHash, entry.hint]))
@@ -319,7 +319,7 @@ layer(NodeContext.layer)("Audit", (it) => {
         yield* Effect.forEach(
           [ANTHROPIC_REDACTION, ANTHROPIC_REDACTION_AGAIN, OPENAI_REDACTION],
           (redaction) =>
-            audit.recordPending(runId, redaction, false).pipe(Effect.flatMap(audit.promote)),
+            audit.recordPending(runId, redaction, false).pipe(Effect.flatMap((id) => audit.promote([id]))),
           { concurrency: 1, discard: true }
         )
 
@@ -336,7 +336,7 @@ layer(NodeContext.layer)("Audit", (it) => {
         const { audit } = yield* openAudit()
         const runId = yield* audit.startRun({ dryRun: true, rulesetHash: RULESET_HASH })
         const redactionId = yield* audit.recordPending(runId, ANTHROPIC_REDACTION, true)
-        yield* audit.promote(redactionId)
+        yield* audit.promote([redactionId])
 
         const entries = yield* audit.rotationList()
         expect(entries).toHaveLength(0)
@@ -350,7 +350,7 @@ layer(NodeContext.layer)("Audit", (it) => {
         const { audit, sql } = yield* openAudit()
         const runId = yield* audit.startRun({ dryRun: false, rulesetHash: RULESET_HASH })
         const redactionId = yield* audit.recordPending(runId, ANTHROPIC_REDACTION, false)
-        yield* audit.promote(redactionId)
+        yield* audit.promote([redactionId])
 
         const rows = yield* sql`
           SELECT path, source_id AS sourceId, rule, secret_hash AS secretHash, hint, context

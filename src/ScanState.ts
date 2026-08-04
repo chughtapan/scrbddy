@@ -114,6 +114,17 @@ export class ScanState extends Context.Tag("ScanState")<
      * @returns An effect that completes once the row is gone.
      */
     readonly forget: (path: string) => Effect.Effect<void, SqlError.SqlError>
+
+    /**
+     * Drops the cached rows for many paths at once. A rollback touches every file a run
+     * changed, so this is one statement rather than one per file.
+     *
+     * @param paths The absolute paths whose rows are dropped.
+     * @returns An effect that completes once the rows are gone.
+     */
+    readonly forgetAll: (
+      paths: readonly string[]
+    ) => Effect.Effect<void, SqlError.SqlError>
     /**
      * Drops every cached row, so the next run covers the whole corpus.
      *
@@ -178,6 +189,10 @@ export const scanStateLive: Layer.Layer<ScanState, never, SqlClient.SqlClient> =
           })
         }),
       forget: (path: string) => sql`DELETE FROM files WHERE path = ${path}`.pipe(Effect.asVoid),
+      forgetAll: (paths: readonly string[]) =>
+        paths.length === 0
+          ? Effect.void
+          : sql`DELETE FROM files WHERE ${sql.in("path", paths)}`.pipe(Effect.asVoid),
       clearAll: () => sql`DELETE FROM files`.pipe(Effect.asVoid)
     }
   })

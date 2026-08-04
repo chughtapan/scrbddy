@@ -99,7 +99,6 @@ const historyRow = Schema.Struct({
 })
 
 /** A `redactions` row narrowed to the hint a rollback listing prints beside a candidate. */
-const hintRow = Schema.Struct({ id: Schema.Number, hint: Schema.String })
 
 /** A single aggregate count. */
 const countRow = Schema.Struct({ count: Schema.Number })
@@ -120,7 +119,6 @@ const decodeFileErrors = Schema.decodeUnknown(Schema.Array(fileErrorRow))
 const decodeScanned = Schema.decodeUnknown(Schema.Array(scannedRow))
 const decodeSourceFindings = Schema.decodeUnknown(Schema.Array(sourceFindingRow))
 const decodeHistory = Schema.decodeUnknown(Schema.Array(historyRow))
-const decodeHints = Schema.decodeUnknown(Schema.Array(hintRow))
 const decodeCounts = Schema.decodeUnknown(Schema.Array(countRow))
 const decodeFreshness = Schema.decodeUnknown(freshnessSetting)
 const decodeAbsolutePath = Schema.decodeUnknown(absolutePath)
@@ -1290,26 +1288,6 @@ const rollbackScope = Effect.fn("rollbackScope")(function* (input: RollbackReque
 })
 
 /**
- * Reads the hint recorded against each candidate. A rollback candidate carries only what
- * an open needs, and a listing has to name the key the way a provider console does.
- *
- * @param ids The redaction ids being listed.
- * @returns The hint recorded for each id.
- */
-const hintsFor = Effect.fn("hintsFor")(function* (ids: readonly number[]) {
-  if (ids.length === 0) {
-    return new Map<number, string>()
-  }
-  const sql = yield* SqlClient.SqlClient
-  const rows = yield* sql`SELECT id, hint FROM redactions WHERE ${sql.in("id", ids)}`
-  const decoded = yield* decodeHints(rows).pipe(
-    Effect.catchTag("ParseError", undecodable("redactions"))
-  )
-  const entries: ReadonlyArray<readonly [number, string]> = decoded.map((row) => [row.id, row.hint])
-  return new Map(entries)
-})
-
-/**
  * Judges one candidate without opening it. Decrypting to render a listing would put a
  * plaintext credential in memory for a command whose whole job is to report.
  *
@@ -1361,14 +1339,13 @@ const renderRollbackList = Effect.fn("renderRollbackList")(function* (
     yield* Console.log("nothing is recoverable; no sealed secret survives for what this names")
     return
   }
-  const hints = yield* hintsFor(candidates.map((candidate) => candidate.redactionId))
   const nowMs = yield* Clock.currentTimeMillis
   yield* Console.log("RECOVERABLE")
   yield* Effect.forEach(
     candidates,
     (candidate) =>
       Effect.flatMap(recoveryStateOf(vault, candidate, nowMs), (state) =>
-        Console.log(candidateLine(candidate, hints.get(candidate.redactionId) ?? "", state))),
+        Console.log(candidateLine(candidate, candidate.hint, state))),
     { concurrency: 1, discard: true }
   )
   yield* Console.log("")
@@ -1433,7 +1410,10 @@ const applyRollback = Effect.fn("applyRollback")(function* (
     yield* Console.log(`nothing matched; "scrbddy rollback --list" shows what is recoverable`)
     return
   }
-  const outcomes = yield* restore.restore(candidates)
+  // The same window the scan honours, so a user who widens `freshnessSeconds` gets it
+  // applied on the way out as well as the way in.
+  const freshnessSeconds = yield* freshnessOf(yield* loadSettings())
+  const outcomes = yield* restore.restore({ candidates, freshnessSeconds })
   yield* Console.log("ROLLBACK")
   yield* Effect.forEach(outcomes, (outcome) => Console.log(restoreLine(outcome)), {
     concurrency: 1,
@@ -1445,7 +1425,7 @@ const applyRollback = Effect.fn("applyRollback")(function* (
   const landed = candidates.filter((candidate) => restored.has(candidate.redactionId))
   yield* audit.markRolledBack(landed.map((candidate) => candidate.token))
   const paths = [...new Set(landed.map((candidate) => candidate.path))]
-  yield* Effect.forEach(paths, (target) => state.forget(target), { concurrency: 1, discard: true })
+  yield* state.forgetAll(paths)
   yield* Console.log("")
   yield* Console.log(`restored ${landed.length} of ${outcomes.length} across ${paths.length} file(s)`)
   if (landed.length === 0) {

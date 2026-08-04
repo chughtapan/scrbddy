@@ -13,7 +13,7 @@
  */
 
 import { Command as PlatformCommand, CommandExecutor, FileSystem, Path } from "@effect/platform"
-import { Config, Context, Duration, Effect, Layer, Option, Stream } from "effect"
+import { Config, Context, Duration, Effect, Layer, Option, Ref, Stream } from "effect"
 import {
   createCipheriv,
   createDecipheriv,
@@ -135,14 +135,18 @@ const runKeychain = (
 ): Effect.Effect<Option.Option<{ readonly exitCode: number; readonly stdout: string }>> =>
   Effect.scoped(
     Effect.gen(function* () {
-    const child = yield* executor.start(command)
-    const [stdout, code] = yield* Effect.all(
-      [
-        Stream.runFold(Stream.decodeText(child.stdout), "", (text, chunk) => `${text}${chunk}`),
-        child.exitCode
-      ],
-      { concurrency: 2 }
-    )
+      const child = yield* executor.start(command)
+      // Both streams are drained while the process runs. An unread pipe fills at 64 KiB
+      // and stalls the writer, so leaving stderr unread would hang a `security` call that
+      // logged more than that. Its content is discarded; only the exit code is consulted.
+      const [stdout, code] = yield* Effect.all(
+        [
+          Stream.runFold(Stream.decodeText(child.stdout), "", (text, chunk) => `${text}${chunk}`),
+          Stream.runDrain(child.stderr),
+          child.exitCode
+        ],
+        { concurrency: 3 }
+      ).pipe(Effect.map(([out, , exit]) => [out, exit] as const))
       return { exitCode: Number(code), stdout }
     })
   ).pipe(
@@ -344,10 +348,47 @@ export const vaultLive: Layer.Layer<
       defaultBackend
     )
 
-    const readKey = (keyId: string): Effect.Effect<Option.Option<Uint8Array>> =>
+    /**
+     * Keys already fetched in this process, by epoch.
+     *
+     * A key is identical for every secret in an epoch, and on darwin each read is a
+     * `security` subprocess: without this, a run that redacts N secrets pays N forks
+     * serialized inside the scan lock, and `rollback --list` pays one per row it renders.
+     * Bounded by the number of live epochs, which retention keeps at two.
+     */
+    const cache = yield* Ref.make(new Map<string, Uint8Array>())
+
+    const readUncached = (keyId: string): Effect.Effect<Option.Option<Uint8Array>> =>
       backend === "keychain"
         ? readKeychainKey(executor, keyId)
         : readFileKey(fs, path, home, keyId)
+
+    const readKey = (keyId: string): Effect.Effect<Option.Option<Uint8Array>> =>
+      Effect.gen(function* () {
+        const held = yield* Ref.get(cache)
+        const hit = held.get(keyId)
+        if (hit !== undefined) {
+          return Option.some(hit)
+        }
+        const fetched = yield* readUncached(keyId)
+        if (Option.isSome(fetched)) {
+          yield* Ref.update(cache, (map) => new Map(map).set(keyId, fetched.value))
+        }
+        return fetched
+      })
+
+    /**
+     * Drops an epoch from the cache so a destroyed key is not answered from memory.
+     *
+     * @param keyId The epoch identifier.
+     * @returns An effect that completes once the entry is gone.
+     */
+    const evict = (keyId: string): Effect.Effect<void> =>
+      Ref.update(cache, (map) => {
+        const next = new Map(map)
+        next.delete(keyId)
+        return next
+      })
 
     const writeKey = (keyId: string, key: Uint8Array): Effect.Effect<boolean> =>
       backend === "keychain"
@@ -370,6 +411,9 @@ export const vaultLive: Layer.Layer<
       }
       const minted = new Uint8Array(randomBytes(KEY_BYTES))
       const stored = yield* writeKey(keyId, minted)
+      if (stored) {
+        yield* Ref.update(cache, (map) => new Map(map).set(keyId, minted))
+      }
       if (!stored) {
         // A racing process may have created it between the read and the write.
         const raced = yield* readKey(keyId)
@@ -451,9 +495,12 @@ export const vaultLive: Layer.Layer<
         }),
 
       destroyEpoch: (keyId: string): Effect.Effect<void> =>
-        backend === "keychain"
-          ? deleteKeychainKey(executor, keyId)
-          : deleteFileKey(fs, path, home, keyId)
+        Effect.zipRight(
+          backend === "keychain"
+            ? deleteKeychainKey(executor, keyId)
+            : deleteFileKey(fs, path, home, keyId),
+          evict(keyId)
+        )
     }
   })
 ).pipe(Layer.withSpan("vaultLive"))
