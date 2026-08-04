@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  GITLEAKS_VERSION: 8.30.1
+
 jobs:
   check:
     # Both are supported platforms, and the scheduler backend differs between them,
@@ -22,14 +25,23 @@ jobs:
           node-version: 22
           cache: npm
 
+      # Install the binary the tests shell out to. Deliberately not
+      # gitleaks/gitleaks-action, which scans a repo for secrets rather than
+      # installing gitleaks, and would flag this project's synthetic fixtures.
       - name: Install gitleaks
-        uses: gitleaks/gitleaks-action@v2
-        with:
-          version: 8.30.1
-        continue-on-error: true
-
-      - name: Verify gitleaks is on PATH
-        run: gitleaks version
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ runner.os }}-${{ runner.arch }}" in
+            Linux-X64)  asset="linux_x64" ;;
+            Linux-ARM64) asset="linux_arm64" ;;
+            macOS-ARM64) asset="darwin_arm64" ;;
+            macOS-X64)  asset="darwin_x64" ;;
+            *) echo "unsupported runner: ${{ runner.os }}-${{ runner.arch }}" >&2; exit 1 ;;
+          esac
+          url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_${asset}.tar.gz"
+          curl -fsSL "$url" | tar -xz -C /usr/local/bin gitleaks
+          gitleaks version
 
       # better-sqlite3 resolves a prebuild per platform and arch; a failure here
       # means the native dependency is unavailable on this runner, not a code bug.
@@ -40,3 +52,5 @@ jobs:
       - run: npm run lint
 
       - run: npm test
+
+      - run: npm run build
