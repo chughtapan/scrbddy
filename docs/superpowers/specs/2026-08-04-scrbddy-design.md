@@ -17,6 +17,11 @@ What it defends against is egress:
 - **Accidental sharing** — publishing a session, pasting a log into an issue, attaching a transcript.
 - **Sync and backup spread** — Time Machine, iCloud, Dropbox, or a repo that picks up dotfiles.
 
+Redaction is forward-looking only. Versioned backups and sync services retain the
+pre-redaction copy, so scrubbing today does not remove a secret already captured by Time
+Machine or already pushed. This is a second reason the rotation list (§8) is the real
+output: it is the only part of this tool that addresses a secret which has already left.
+
 A secret that reached a transcript also reached the model provider. The correct
 response to a finding is to **rotate the key**; redaction is hygiene, not containment.
 This is why the audit database (§8) is a first-class output rather than a debugging aid:
@@ -26,7 +31,7 @@ its purpose is to tell the user which keys to rotate.
 
 - No backup or restore. Redaction is irreversible by design decision.
 - **SQLite-backed histories are out of scope entirely** — not scanned, not reported.
-  See §6.3 for what this excludes.
+  See §6.6 for what this excludes.
 - No custom detectors. Detection is delegated to gitleaks.
 - No daemon, no TUI, no HTTP server.
 - **No modification of any other tool's configuration.** scrbddy installs no editor
@@ -84,15 +89,13 @@ Each service is a `Context.Tag` with a `Layer`, one purpose each:
 
 | Module | Responsibility |
 |---|---|
-| `Sources.ts` | Static registry: where each harness and shell stores history. Pure data, no service. |
-| `Detect.ts` | Expand globs, stat, report which sources are present on this machine. |
+| `Sources.ts` | Platform-conditional registry plus detection: expand globs, stat, report which sources are present. |
 | `Scanner.ts` | Run gitleaks, decode its JSON, apply the rule allowlist. |
 | `Redactor.ts` | Rewrite matched spans in place, per file kind. |
-| `Database.ts` | `SqliteClient` layer plus migrations. |
+| `Database.ts` | `SqliteClient` layer, migrations, and settings rows (custom paths, disabled sources). |
 | `Audit.ts` | Records every redaction and run; answers the rotation query. |
 | `ScanState.ts` | Per-file mtime/size cache and ruleset-hash invalidation. |
-| `Config.ts` | User config: disabled sources, custom paths, schedule. |
-| `Schedule.ts` | Install and remove the launchd agent. |
+| `Schedule.ts` | Install and remove the schedule: launchd on darwin, crontab on linux. |
 | `main.ts` | `Command` tree, layer wiring, `NodeRuntime.runMain`. |
 
 `Audit` and `ScanState` depend on `SqlClient`; everything touching disk depends on
@@ -103,13 +106,20 @@ Each service is a `Context.Tag` with a `Layer`, one purpose each:
 ```ts
 type SourceKind = 'jsonl' | 'text'
 
+type Platform = 'darwin' | 'linux'
+
 type Source = {
   readonly id: string
   readonly label: string
   readonly kind: SourceKind
-  readonly paths: readonly string[]   // globs, ~-expanded at detect time
+  readonly paths: readonly string[]        // globs, ~-expanded at detect time
+  readonly platforms?: readonly Platform[] // omitted means both
 }
 ```
+
+scrbddy supports darwin and linux, so the registry is platform-conditional rather than
+one flat list. Sources for the wrong platform are absent from detection entirely, not
+reported as `not found`.
 
 Grounded in the storage locations researched and verified on this machine:
 
@@ -120,11 +130,12 @@ Grounded in the storage locations researched and verified on this machine:
 | `codex` | jsonl | `~/.codex/sessions/**/*.jsonl`, `~/.codex/archived_sessions/**/*.jsonl`, `~/.codex/history.jsonl`, `~/.codex/session_index.jsonl` |
 | `codex-shell` | text | `~/.codex/shell_snapshots/**` |
 | `cursor` | text | `~/.cursor/projects/**`, `~/.cursor/ai-tracking/**` |
+| `cursor-linux` | text | `~/.config/Cursor/User/workspaceStorage/**` (linux only) |
 | `opencode` | jsonl | `~/.local/share/opencode/**`, `~/.config/opencode/**` |
 | `copilot` | jsonl | `~/.copilot/**` |
 | `aider` | text | `~/.aider.chat.history.md`, `~/.aider.input.history` |
 | `gemini` | jsonl | `~/.gemini/tmp/**` |
-| `zsh` | text | `~/.zsh_history`, `~/.zsh_sessions/*.history` |
+| `zsh` | text | `~/.zsh_history`; `~/.zsh_sessions/*.history` (darwin only) |
 | `bash` | text | `~/.bash_history`, `~/.sh_history` |
 | `fish` | text | `~/.local/share/fish/fish_history` |
 | `repl` | text | `~/.python_history`, `~/.node_repl_history`, `~/.psql_history`, `~/.sqlite_history`, `~/.mysql_history`, `~/.irb_history` |
@@ -151,10 +162,18 @@ Two correctness requirements:
    rewrite. Recording pre-write values re-queues the file on every subsequent run.
 2. **Ruleset invalidation.** Each `files` row stores the `ruleset_hash` it was scanned
    under — SHA-256 of the gitleaks version string, the bytes of the shipped gitleaks
-   config, and the sorted rule allowlist. A row whose hash differs from the current one
+   config, the sorted rule allowlist, the scanner argument vector, the source's `kind`,
+   and a `REDACTOR_VERSION` constant bumped whenever redaction or parsing behaviour
+   changes. Hashing only the gitleaks config would leave rows marked clean across a
+   scrbddy upgrade that changed how files are parsed or rewritten. A row whose hash differs from the current one
    is stale regardless of mtime, so a ruleset change re-scans everything without a
    separate invalidation step. Without this, upgrading gitleaks or adding a rule
    silently finds nothing, because every file is still marked clean.
+
+**A dry run never writes `files`.** `scrbddy install` ends in a dry run; if that pass
+marked every file clean, the first scheduled run would find nothing and the tool would
+redact nothing, forever, while reporting success. State is written only by a run that
+applies.
 
 mtime is a heuristic. Restores and `rsync` can reinstate old timestamps, so a file can
 be missed; `scrbddy scan --all` bypasses the cache.
@@ -171,15 +190,27 @@ pipeline in two:
 - **Full run** (first run, `--all`, or after ruleset invalidation): one invocation per
   source root directory. A handful of processes cover the whole corpus.
 - **Incremental run**: one invocation per changed file. The changed set is normally a
-  few files, so process-spawn overhead is irrelevant; when it is not, the full-run path
-  applies instead. The switch is a size threshold on the changed set.
+  few files, so process-spawn overhead is irrelevant. The run type alone selects the
+  shape; there is no tunable threshold.
 
 ```
 gitleaks dir <path> --config <shipped.toml> --report-format json --report-path <tmp>
 ```
 
-`Command` from `@effect/platform` runs it — exit status and stderr become
-typed failures rather than something to inspect by hand. The report is decoded with
+`Command` from `@effect/platform` runs it. **A nonzero exit is not a failure:** gitleaks
+exits nonzero precisely when it finds leaks, so status is interpreted, not merely
+checked — findings-present and hard-failure are distinct outcomes, and conflating them
+would turn every successful detection into a `GitleaksFailure`.
+
+The report file is itself a secret-bearing artifact: `--report-path` writes raw `Secret`
+and `Match` values in plaintext. It is created inside `~/.scrbddy/` (mode 0700) with
+mode 0600, read once, and deleted in a `Scope` finaliser so a crash cannot strand it in
+a world-readable temp directory.
+
+**Invocation boundary.** A full run invokes gitleaks per *source root*, which can walk
+files the registry's globs never matched — including credential stores and SQLite
+databases sitting in the same directory. Findings are therefore filtered back against
+the resolved glob set before anything is redacted, and paths outside it are discarded. The report is decoded with
 `Schema.Array(GitleaksFinding)`; the fields consumed are `RuleID`, `File`, `StartLine`,
 `StartColumn`, `EndColumn`, `Match`, `Secret`. A malformed report fails the run for that
 path rather than yielding partially-typed findings, because the values drive irreversible
@@ -215,24 +246,109 @@ Replacement text is `[REDACTED:<RuleID>]`. Within a file, every exact occurrence
 found secret is replaced, not only the first — a credential typically recurs across a
 tool call and its result.
 
-### 6.1 jsonl
+Redaction rewrites real user files with no backup behind it, so every gate in §6.3 is a
+correctness requirement rather than hardening. Several were learned from Bulwark's
+redactor (Apache 2.0, `crates/bulwark-core/src/ai_scan/redact.rs`), which hit them in
+production; see §14.
 
-Only the offending line is touched: parse that single line as JSON, walk its string
-values, replace, re-serialize, and splice it back. Every other line stays byte-identical,
-so a bad rule cannot damage a whole transcript.
+### 6.1 jsonl — streamed, line-scoped
+
+Read the file **one line at a time**, never whole. Lines without a finding are copied
+through byte-identical. A line with a finding is parsed as JSON, its string values
+walked and replaced, re-serialized, and written in place of the original.
+
+Peak memory is the longest line, measured at 0.5 MB across a corpus whose largest file
+is 115 MB. Coverage stays 100% — every byte is examined. This is deliberately *not*
+Bulwark's fixed scan window, which bounds memory by never inspecting past a cutoff and
+therefore silently under-reports on exactly the long sessions most likely to hold a
+secret.
+
+Line-scoping also keeps the blast radius at one line: a misfiring rule cannot damage a
+whole transcript.
+
+**Multi-line secrets are a known gap in JSONL, not a solved case.** A PEM stored in JSON
+is serialised with literal backslash-n; the file contains no real newline byte
+(verified). gitleaks' multi-line rules expect real newlines, so they do not match, and
+such a key is never detected in a transcript at all. Compounding it, `JSON.parse`
+converts those escapes to real newlines, so gitleaks' reported `Secret` — taken from raw
+bytes — would not appear in the decoded string.
+
+Two consequences, both binding:
+
+1. Matching is performed against **the raw line text**, not the parsed object, so the
+   reported `Secret` is compared against the same bytes gitleaks saw.
+2. `status` and the audit database must not imply private keys are covered in `jsonl`
+   sources. They are covered in `text` sources only.
 
 `JSON.parse` → `JSON.stringify` is not byte-preserving: it normalizes unicode escapes
-and insignificant whitespace on the rewritten line. Consumers that read these files
-line-by-line are unaffected; anything holding byte offsets into the file would not be.
-Accepted, and scoped to lines that actually contain a finding.
+and insignificant whitespace on the rewritten line. Consumers reading these files
+line-by-line are unaffected; anything holding byte offsets is not. Accepted, and scoped
+to lines that actually contain a finding.
 
-If a line fails to parse as JSON, it is treated as `text`.
+A line that fails to parse as JSON is left untouched and recorded as an error against
+the run.
 
-### 6.2 text
+### 6.2 text — whole file, one unit
 
-Direct replacement of the matched span. No structural parsing.
+Read the whole file and redact it as a single unit. Registry `text` sources are small —
+the largest shell history on the development machine is 48 KB — and a file larger than
+**8 MB** is refused and reported rather than loaded.
 
-### 6.3 Excluded: SQLite-backed histories
+Whole-unit redaction is required here, not a shortcut: in a plaintext file a PEM private
+key spans real newlines, and a line-at-a-time pass matches none of them. Bulwark's
+comment on the bug it replaced (`redact.rs:143-146`): *"multi-line secrets … can never
+match a line-at-a-time pass — the previous line-oriented redactor reported those files
+'redactable' and then left the secret on disk."* Silent non-redaction is the worst
+outcome available, because the audit database then asserts a file is clean when it is
+not.
+
+The blast-radius guarantee therefore differs by kind, and `scrbddy status` says so
+rather than implying one rule.
+
+### 6.3 Refusal gates
+
+Each gate refuses loudly — an error recorded against the run and shown in `status` —
+never a silent skip.
+
+| Gate | Rule |
+|---|---|
+| **Symlink** | `readLink` succeeds exactly when the path is a symlink; if it does, refuse. `realPath` is compared against the resolved path to catch symlinked ancestors. Paths come from globbing `$HOME`, and without this a planted symlink redirects the overwrite onto any file the user can write. **Residual risk, accepted:** Effect's `FileSystem` exposes only plain open flags, so `O_NOFOLLOW` is unavailable and a symlink swapped in between the check and the open still redirects the write. This stops accidents, not an adversary with local write access — who, per the threat model, has already won. |
+| **Non-UTF-8** | A file that is not valid UTF-8 is refused, not decoded lossily. A lossy round-trip turns each stray byte into a 3-byte `U+FFFD` and corrupts the file. `.zsh_history` with metafied bytes is the live case. |
+| **Functional secrets** | Never rewrite a file whose secrets are load-bearing: `.env` and `.env.*`, and known credential stores (`auth.json`, `.credentials.json`, `mcp-oauth-tokens.json`, `*.pem`, `*.key`). These hold working credentials; redacting one breaks the tool and destroys the only copy. The answer for these is rotation. Reachable only through `customPaths`, and refused there. |
+| **Freshness** | Files modified within `freshnessSeconds` are skipped (§4). |
+| **Size** | `text` files over 8 MB are refused rather than read whole. |
+
+### 6.4 Atomicity
+
+Write to a temp file in the same directory, created with an exclusive flag (`wx`) so a
+pre-existing name is never written through. Apply the original's permission bits, then
+`fsync` the file, then `rename` over the original, then `fsync` the parent directory —
+without the last step the rename itself is not durable across a power loss. On any
+failure the temp file is removed.
+
+Known losses, accepted and stated rather than implied away: the rewritten file is a new
+inode, so ACLs, extended attributes, BSD flags, and hardlink identity do not survive.
+Permissions are applied before `fsync` so the durable copy already carries them.
+
+### 6.5 Races this design does not close
+
+Three, each real and each accepted with a named mitigation rather than a claim of safety.
+
+- **Open file handles.** `rename` swaps the inode; a process still holding the old one
+  keeps appending to an unlinked file, and that output is lost. The freshness guard
+  (§6.3) proves nothing about open descriptors — only that nothing wrote recently. It
+  reduces the window; it does not close it. The 60-second default is a trade, and
+  raising it trades coverage for safety.
+- **Scan-to-write.** A file can change between gitleaks reading it and the rewrite. Size
+  and mtime are re-checked immediately before the swap and the file is skipped if either
+  moved, which shrinks the window without eliminating it.
+- **Filesystem versus database.** A rewrite and its audit row cannot commit atomically.
+  The audit row is written **first**, marked `pending`, and promoted after the rename
+  succeeds. A crash between the two leaves a `pending` row — a visible over-report,
+  which is the safe direction: it may name a key that was not actually redacted, but it
+  never destroys a secret without recording it.
+
+### 6.6 Excluded: SQLite-backed histories
 
 Histories stored in SQLite are **out of scope** — not scanned, not reported, absent
 from the registry. They are live databases that a running Cursor or Codex holds open in
@@ -252,12 +368,6 @@ means those files are clean — not that Cursor chats have been checked.
 
 With SQLite gone, `SourceKind` is `'jsonl' | 'text'` and `status` renders two states
 plus absence: `clean`, `findings`, `not found`.
-
-### 6.4 Atomicity
-
-Write to a sibling temp file, `fsync`, then `rename` over the original. A crash
-mid-redaction leaves either the old file or the new one, never a truncated one.
-Original mode and ownership are preserved.
 
 ## 7. Concurrency
 
@@ -347,34 +457,43 @@ audit --prune <days>` deletes older rows.
 
 ## 9. Configuration
 
-`~/.scrbddy/config.json`, decoded through a `Schema.Class`. A malformed or
-partially-hand-edited config fails with a `SchemaError` naming the offending field
-rather than silently defaulting — a config that quietly loses `freshnessSeconds` would
-disable a safety guard without saying so.
+There is no config file. Settings live in the database (§8) as rows, and the schedule
+lives in the platform's own scheduler entry, which is already its source of truth.
 
-```json
-{
-  "version": 1,
-  "disabledSources": [],
-  "customPaths": ["~/notes/scratch.md"],
-  "schedule": { "hour": 3, "minute": 0 },
-  "freshnessSeconds": 60
-}
-```
+| Setting | Home |
+|---|---|
+| custom paths | `settings` rows, written by `scrbddy path add` |
+| disabled sources | `settings` rows, written by `scrbddy source disable` |
+| `freshnessSeconds` | `settings` row, default 60 |
+| schedule | the launchd plist / crontab line itself |
+
+This removes a file format, a `Schema` boundary, and a class of drift where a
+hand-edited JSON file disagrees with the installed schedule. `scrbddy status` renders
+the effective settings, so they stay inspectable without being hand-editable.
 
 ## 10. Scheduling
 
-**launchd, not crontab.** On macOS the cron daemon needs Full Disk Access granted
-before it can read `~/.claude` at all; a per-user LaunchAgent runs in the user's session
-and inherits existing TCC grants. The UX still reads as cron.
+Two backends behind one `Schedule` service, selected by platform.
 
-`~/Library/LaunchAgents/com.scrbddy.scan.plist` — `ProgramArguments` invoking
-`scrbddy scan`, `StartCalendarInterval` from `config.schedule`, `RunAtLoad` false,
-stdout and stderr to `~/.scrbddy/log/`. `scrbddy cron` writes the plist and
-`launchctl bootstrap`s it; `scrbddy uninstall` bootouts and removes it, leaving config
-and audit log intact.
+**darwin — launchd.** `~/Library/LaunchAgents/com.scrbddy.scan.plist`, with
+`ProgramArguments` invoking the resolved absolute path to the `scrbddy` executable,
+`StartCalendarInterval` from the requested time, `RunAtLoad` false, and stdout/stderr to
+`~/.scrbddy/log/`. Installed with `launchctl bootstrap`, removed with `launchctl bootout`.
 
-On Linux the same command writes a crontab entry instead.
+launchd rather than crontab is macOS-specific reasoning: the cron daemon needs Full Disk
+Access granted before it can read `~/.claude` at all, whereas a per-user LaunchAgent
+inherits the session's TCC grants.
+
+**linux — crontab.** A single managed line in the user crontab, delimited by
+`# BEGIN scrbddy` / `# END scrbddy` so install and uninstall can rewrite exactly their
+own block and never disturb neighbouring entries. No TCC equivalent applies.
+
+The CLI reads as `cron` on both.
+
+**Executable resolution.** Both backends need an absolute path to a real executable, so
+`scrbddy install` resolves it and fails loudly if the running process cannot identify a
+stable path — a schedule pointing at a temporary or relative path is a silent no-op at
+3 a.m. See §15.
 
 ## 11. CLI
 
@@ -426,8 +545,8 @@ Errors are `Schema.TaggedError` — `GitleaksFailure`, `RedactionFailure`,
 with `Effect.catchTag`. No raw throws, no `try`/`catch`, no `any`, no `as`. Business
 logic returning an `Effect` is written with `Effect.fn` so failures carry spans.
 
-Boundaries decoded with `Schema`: the gitleaks report, `config.json`, every database
-row, and every path from user input. `SourceKind` matches are exhaustive.
+Boundaries decoded with `Schema`: the gitleaks report, every database row, and every
+path from user input. `SourceKind` matches are exhaustive.
 
 `eslint-plugin-agent-code-guard` is the lint floor and enforces most of the above at
 edit time.
@@ -441,14 +560,68 @@ does not abort the remaining files.
 `FileSystem` is provided from a fixture layer, so no test can reach the real `$HOME` —
 a test that scanned it would redact several gigabytes of real transcripts irreversibly.
 
-- `Detect`, `ScanState`, `Redactor`, and `Audit` run against a fixture filesystem layer.
+- `Sources` resolves platform-conditional paths for both darwin and linux, and reports
+  wrong-platform sources as absent rather than `not found`.
 - `Scanner` runs against recorded gitleaks reports with a stub `CommandExecutor` layer,
   covering the allowlist dropping a disallowed `RuleID` and a malformed report failing
   the path.
-- Redaction fixtures plant synthetic credentials matching allowlisted rules and assert:
-  the output is still valid JSONL; only the target line differs byte-wise; the audit row
-  contains no raw secret; `files` records post-write mtime and size.
-- A ruleset-hash change re-scans previously clean files.
-- The freshness guard skips a file touched within the window.
-- `Audit` migrations apply cleanly from empty, and the rotation query returns one row
-  per distinct secret.
+- `Redactor` — one case per refusal gate in §6.3, each asserting the file is unchanged
+  and an error is recorded: symlink, non-UTF-8 (metafied `.zsh_history` bytes), dotenv,
+  credential store, oversized `text` file, fresh file.
+- `Redactor` jsonl: streaming a fixture larger than any single buffer, asserting output
+  is valid JSONL, only the target line differs byte-wise, and peak memory tracks the
+  longest line rather than file size.
+- `Redactor` text: a PEM block spanning real newlines is fully removed — the regression
+  test for the line-oriented bug described in §6.2.
+- `Redactor` atomicity: a failure mid-write leaves the original intact and no temp file.
+- `Audit` rows contain no raw secret; the rotation query returns one row per distinct
+  secret; migrations apply cleanly from empty.
+- `ScanState` records post-write mtime and size; a ruleset-hash change re-scans
+  previously clean files.
+- `Schedule` writes and removes its own crontab block without disturbing neighbouring
+  lines, and produces a valid plist on darwin.
+
+## 14. Prior art
+
+[Bulwark](https://github.com/vietanhdev/bulwark) (Apache 2.0) scans and redacts AI agent
+transcripts across ten agents. It is **Linux-only** — its release workflow and flatpak
+manifest target linux x64/arm64, and the sole Apple reference is "a Linux VM on Apple
+silicon" — so it cannot serve the darwin half of this tool. It also does not scan shell
+history content; its `ShellHistoryConfigCollector` inspects shell *configuration*.
+
+scrbddy does not depend on it. Its redactor was read and these defences adopted, each
+one scar tissue from a bug it already hit (`crates/bulwark-core/src/ai_scan/redact.rs`):
+
+| Adopted | Source |
+|---|---|
+| Symlink refusal, `O_NOFOLLOW` open | `redact.rs:96-103`, `:308-316` |
+| Non-UTF-8 refusal rather than lossy decode | `redact.rs:222-224` |
+| Whole-unit redaction for multi-line secrets | `redact.rs:143-146` |
+| Dotenv / functional-secret refusal | `redact.rs:108-120` |
+| `O_EXCL` temp and atomic permission-preserving swap | `redact.rs:180-187`, `:201` |
+
+Two places scrbddy deliberately diverges:
+
+- **Bounded memory.** Bulwark caps at `MAX_SCAN_BYTES` and copies the tail verbatim,
+  which bounds memory by never inspecting past the cutoff. scrbddy streams JSONL by line
+  instead: same bounded memory, full coverage.
+- **Automatic redaction.** Bulwark keeps redaction manual on principle
+  (`redact.rs:1-3`). scrbddy redacts on a schedule, which is a deliberate product
+  choice, and the reason §6.3's gates are load-bearing rather than defensive extras.
+
+It also keeps `0600` backups. scrbddy does not, by explicit decision; the audit database
+(§8) is the compensating control.
+
+## 15. Distribution
+
+A scheduled agent needs an absolute path to a real executable, so packaging is part of
+this design rather than a follow-up.
+
+- `package.json` `bin` entry pointing at the built CLI; the build emits a Node-runnable
+  bundle.
+- Installed via `npm install -g`, which puts `scrbddy` on `PATH` at a stable location.
+- `scrbddy install` resolves that absolute path, verifies it is executable, and refuses
+  to write a schedule otherwise. A plist or crontab line pointing at a relative or
+  temporary path fails silently overnight, which is indistinguishable from working.
+- CI builds and tests on darwin and linux, since both are supported platforms and
+  `better-sqlite3` resolves prebuilds per platform and arch.
