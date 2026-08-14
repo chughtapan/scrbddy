@@ -13,8 +13,9 @@ binary. Both platforms are supported.
 It is the source of truth for module boundaries and, more importantly, for the
 constraints below — several of which are non-obvious and load-bearing.
 
-Status: spec approved, implementation not yet scaffolded. Build, lint, and test
-commands land with the scaffold; this file is updated then.
+Build with `npm run build`. Verify with `npm run check`, which runs the typecheck, the
+lint floor and the test suite; run it before every commit. `src/README.md` maps each
+module to what it owns.
 
 ## Stack
 

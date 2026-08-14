@@ -8,12 +8,9 @@ plaintext and stay there. On one real machine scrbddy found seven live credentia
 fish history going back months. It covers Claude Code, Codex, Cursor, opencode, Copilot,
 Aider and Gemini, plus zsh, bash, fish and REPL histories.
 
-**Once installed it edits your files nightly, irreversibly, without asking.** There are no
-backups. That risk is bounded by only ever acting on 30 provider-prefixed rules — never
-generic or entropy-based ones — so a false positive is unlikely, not impossible.
-
-Scrubbing isn't the fix either. The secret already reached the provider, so the output
-that matters is `scrbddy audit --rotate`.
+Once installed it edits your files nightly. It acts only on 30 provider-prefixed rules,
+never generic or entropy-based ones. Redactions stay reversible for 30 days: to put one
+back, run `scrbddy rollback`.
 
 ## Getting started
 
@@ -29,7 +26,7 @@ cd scrbddy && npm install && npm run build && npm link
 scrbddy status                        # what's on this machine
 scrbddy scan --dry-run                # find secrets, write nothing
 scrbddy audit --rotate                # which keys to rotate
-scrbddy scan                          # scrub them (irreversible)
+scrbddy scan                          # scrub them
 scrbddy install                       # run it daily from now on
 ```
 
@@ -37,6 +34,8 @@ scrbddy install                       # run it daily from now on
 
 | | |
 |---|---|
+| See what can still be put back | `scrbddy rollback --list` |
+| Put a redaction back | `scrbddy rollback --id 42` |
 | Scan one source | `scrbddy scan --source fish` |
 | Scan a file outside the registry | `scrbddy path add ~/notes.md --kind text` |
 | Turn a source off | `scrbddy source disable cursor` |
