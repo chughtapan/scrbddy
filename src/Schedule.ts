@@ -199,7 +199,7 @@ const resolveNode = (deps: Deps): Effect.Effect<string, ExecutableMissing> =>
 const resolveEntrypoint = (deps: Deps): Effect.Effect<string, ExecutableMissing> =>
   Effect.gen(function* () {
     const here = decodeURIComponent(new URL(import.meta.url).pathname)
-    const candidate = deps.path.join(deps.path.dirname(here), "main.js")
+    const candidate = deps.path.join(deps.path.dirname(here), "bin.js")
     const present = yield* isRegularFile(deps.fs, candidate)
     if (!present) {
       return yield* Effect.fail(new ExecutableMissing({ name: "scrbddy" }))

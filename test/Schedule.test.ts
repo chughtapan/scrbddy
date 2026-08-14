@@ -166,7 +166,7 @@ const shellHomeName = "it's 100% here"
 const controlBinName = `bin${String.fromCodePoint(1)}x`
 
 /** File standing in for the built entrypoint the resolver expects beside the module. */
-const standInName = "stand-in-main.js"
+const standInName = "stand-in-bin.js"
 
 /** File standing in for a running interpreter that is no longer executable. */
 const replacedNodeName = "replaced-node"
@@ -319,11 +319,11 @@ interface ScheduleFixture {
 
 /**
  * The entrypoint the resolver derives from the module's own location. `Schedule.ts` sits
- * beside `main.js` once built, so the path it looks for is this file's sibling directory.
- * The repository holds `src/main.ts` and never `src/main.js`, so the path is absent until
+ * beside `bin.js` once built, so the path it looks for is this file's sibling directory.
+ * The repository holds `src/bin.ts` and never `src/bin.js`, so the path is absent until
  * a test substitutes a stand-in for it.
  */
-const expectedEntrypoint = decodeURIComponent(new URL("../src/main.js", import.meta.url).pathname)
+const expectedEntrypoint = decodeURIComponent(new URL("../src/bin.js", import.meta.url).pathname)
 
 /**
  * Builds a subprocess result.
