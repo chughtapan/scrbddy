@@ -23,6 +23,7 @@ import {
   Layer,
   Option,
   Ref,
+  Schema,
   Sink,
   Stream,
   type Scope
@@ -324,6 +325,14 @@ interface ScheduleFixture {
  * a test substitutes a stand-in for it.
  */
 const expectedEntrypoint = decodeURIComponent(new URL("../src/bin.js", import.meta.url).pathname)
+
+/** Path of the package manifest the scheduled entrypoint must agree with. */
+const manifestPath = decodeURIComponent(new URL("../package.json", import.meta.url).pathname)
+
+/** The `bin` field naming the executable a schedule entry has to run. */
+const decodeManifest = Schema.decodeUnknownSync(
+  Schema.Struct({ bin: Schema.Struct({ scrbddy: Schema.String }) })
+)
 
 /**
  * Builds a subprocess result.
@@ -881,6 +890,17 @@ describe("Schedule executable resolution", () => {
         expect(entryPath).toContain(fixture.bin)
         expect(entryPath).not.toContain(fixture.shadow)
       })))
+
+  it.effect("targets the entrypoint the package manifest publishes as `scrbddy`", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const manifest = decodeManifest(JSON.parse(yield* fs.readFileString(manifestPath)))
+      // Nothing but this ties the resolver's sibling filename to the published binary.
+      // Comparing the resolver against a constant this file also owns passes for any
+      // filename, including a module that defines the command tree without running it.
+      expect(path.basename(expectedEntrypoint)).toBe(path.basename(manifest.bin.scrbddy))
+    }).pipe(Effect.provide(NodeContext.layer)))
 
   it.scoped("fails with ExecutableMissing when the built entrypoint is absent", () =>
     withSchedule({ entrypointPresent: false }, () =>
