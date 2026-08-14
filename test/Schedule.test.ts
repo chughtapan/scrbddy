@@ -7,7 +7,8 @@
  * The built entrypoint the resolver looks for is a sibling of the module under test, so
  * a stat substitution stands a real temporary file in for it. That is the only piece of
  * the filesystem these tests fake; everything else is the real platform filesystem
- * beneath a temporary directory removed when the test scope closes.
+ * beneath a temporary directory removed when the test scope closes, apart from one
+ * read-only look at the package manifest.
  */
 
 import { CommandExecutor, FileSystem, Path } from "@effect/platform"
