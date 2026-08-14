@@ -29,7 +29,10 @@ its purpose is to tell the user which keys to rotate.
 
 ## Non-goals
 
-- No backup or restore. Redaction is irreversible by design decision.
+- No whole-file backup. The vault seals each redacted secret and the site it came from
+  for 30 days, so a redaction is reversible with `scrbddy rollback` inside that window
+  and permanent after it. Language elsewhere in this document calling redaction
+  irreversible predates the vault; read it as "permanent once the epoch key expires".
 - **SQLite-backed histories are out of scope entirely** — not scanned, not reported.
   See §6.6 for what this excludes.
 - No custom detectors. Detection is delegated to gitleaks.
@@ -92,14 +95,18 @@ Each service is a `Context.Tag` with a `Layer`, one purpose each:
 | `Sources.ts` | Platform-conditional registry plus detection: expand globs, stat, report which sources are present. |
 | `Scanner.ts` | Run gitleaks, decode its JSON, apply the rule allowlist. |
 | `Redactor.ts` | Rewrite matched spans in place, per file kind. |
+| `Vault.ts` | The epoch key store and the AES-256-GCM seal: login keychain on darwin, a 0600 file elsewhere. |
+| `Restore.ts` | Undo a redaction: open a sealed secret and write it back at the site its placeholder marks. |
+| `FileSwap.ts` | Replace a file's contents atomically, plus the byte-level reads and the symlink and freshness predicates its callers gate on. |
 | `Database.ts` | `SqliteClient` layer, migrations, and settings rows (custom paths, disabled sources). |
 | `Audit.ts` | Records every redaction and run; answers the rotation query. |
 | `ScanState.ts` | Per-file mtime/size cache and ruleset-hash invalidation. |
 | `Schedule.ts` | Install and remove the schedule: launchd on darwin, crontab on linux. |
-| `main.ts` | `Command` tree, layer wiring, `NodeRuntime.runMain`. |
+| `main.ts` | `Command` tree, the scan pipeline, and layer composition. |
+| `bin.ts` | The executable entry point: reads argv, provides `appLayer`, runs. |
 
 `Audit` and `ScanState` depend on `SqlClient`; everything touching disk depends on
-`FileSystem`. Layers are provided once at the edge in `main.ts`, never locally.
+`FileSystem`. Layers are composed in `main.ts` and provided once in `bin.ts`, never locally.
 
 ## 3. Source registry
 
@@ -551,6 +558,8 @@ scrbddy audit [--rotate] [--rule <id>] [--since <date>] [--prune <days>]
 scrbddy install                      detect sources, write config, install schedule,
                                      then run the first scan with --dry-run
 scrbddy uninstall                    remove the schedule
+scrbddy rollback [--list] [--run <id>] [--path <path>] [--id <id>]
+                                     put a sealed secret back while it still exists
 scrbddy path add <path> --kind jsonl|text
 scrbddy path rm|list                 custom paths; kind is required on add
 scrbddy source enable|disable <id>
@@ -559,8 +568,8 @@ scrbddy source enable|disable <id>
 `scrbddy audit --rotate` prints the rotation list — the tool's primary output under the
 threat model.
 
-`install` deliberately ends in a dry run. The first pass covers the entire corpus with
-no backups behind it, so the finding count is shown before anything is modified.
+`install` deliberately ends in a dry run. The first pass covers the entire corpus, so the
+finding count is shown before anything is modified.
 
 ```
 $ scrbddy status

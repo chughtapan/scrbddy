@@ -38,7 +38,7 @@ everything: no manual `spawn`, no `node:fs`, no hand-written argument parsing, n
 
 `Schema` is in core; `@effect/schema` is superseded and must not be added. Never `any`,
 never `as`, never a namespace. Business logic returning an `Effect` uses `Effect.fn`.
-Layers are provided once at the edge in `main.ts`.
+Layers are composed in `main.ts` and provided once in `bin.ts`.
 
 `Command` means two different things — a CLI subcommand in `@effect/cli`, a subprocess
 in `@effect/platform`. `Schedule` is likewise both an Effect primitive and this

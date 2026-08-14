@@ -1,7 +1,7 @@
 /**
- * CLI entrypoint. Defines the `@effect/cli` command tree, holds the scan
- * pipeline that stitches the services together, and provides every layer once
- * before handing the program to NodeRuntime. No other module provides a layer.
+ * The CLI command tree. Defines the `@effect/cli` commands, holds the scan pipeline
+ * that stitches the services together, and composes `appLayer`, which `bin.ts` provides
+ * before running. No other module provides a layer.
  */
 
 import * as Cli from "@effect/cli"
