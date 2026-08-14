@@ -8,9 +8,9 @@ plaintext and stay there. On one real machine scrbddy found seven live credentia
 fish history going back months. It covers Claude Code, Codex, Cursor, opencode, Copilot,
 Aider and Gemini, plus zsh, bash, fish and REPL histories.
 
-Once installed it edits your files nightly. It acts only on 30 provider-prefixed rules,
-never generic or entropy-based ones. Redactions stay reversible for 30 days: to put one
-back, run `scrbddy rollback`.
+Once installed it edits your files nightly. It acts only on 30 rules — 29 provider token
+formats plus PEM private keys — never generic or entropy-based ones. Redactions stay
+reversible for 30 days: to put one back, run `scrbddy rollback`.
 
 ## Getting started
 
@@ -36,6 +36,8 @@ scrbddy install                       # run it daily from now on
 |---|---|
 | See what can still be put back | `scrbddy rollback --list` |
 | Put a redaction back | `scrbddy rollback --id 42` |
+| Put back everything one run changed | `scrbddy rollback --run 7` |
+| Put back everything in one file | `scrbddy rollback --path ~/.zsh_history` |
 | Scan one source | `scrbddy scan --source fish` |
 | Scan a file outside the registry | `scrbddy path add ~/notes.md --kind text` |
 | Turn a source off | `scrbddy source disable cursor` |
